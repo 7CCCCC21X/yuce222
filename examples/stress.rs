@@ -3,7 +3,7 @@
 //! 用法：cargo run --release --example stress -- <场景> [张数]
 //!   cancel N   先挂满约 N 张，再量零散到点和 800 张同一刻到点的撤单
 //!   sparse N   约 N 张挂着、按官方限额，每 2.5 秒才到点一场（平时撤单就是这样：之前连接都闲着）
-//!   listing    全部卡同时发布，量发现到双边挂上
+//!   listing    全部卡同时发布，按官方限额，量发布到双边挂上：先用一个 App 的 Key，再用两个
 //!   pause N    约 N 张挂单一次全部撤掉，先不限额、再按官方限额
 //!   quiet S    挂满后静置 S 秒，看 CPU 和内存
 //!   locks N    约 N 张挂着时，抢账本那把锁最久要等多久：平时、改档位表、全部撤掉
@@ -92,7 +92,10 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("cancel") => cancel(n),
         Some("sparse") => sparse(n),
-        Some("listing") => listing(),
+        Some("listing") => {
+            listing(false);
+            listing(true);
+        }
         Some("pause") => {
             pause(n, false);
             pause(n, true);
@@ -181,29 +184,43 @@ fn cancel(n: usize) {
     table(&r, &[Stage::Snapshot, Stage::DbCommit]);
 }
 
-/// 29 张卡同一刻发布（纽约 12 月 23 日 10:00 = 15:00 UTC 是整点，美股、黄金、加密都有场次）。
-fn listing() {
-    let mut e = env(&[("PREOPEN_MARKETS", "all"), ("PREOPEN_US_HOURS", "23h"), ("CORE_THREADS", "2"), ("PREOPEN_LEVELS", "48x10")]);
-    e.push(("PREOPEN_AHEAD_MINUTES", "60".into()));
-    let r = Rig::new(Opts { at: utc(14, 59, 40), speed: 1.0, lag_ms: 5_000, ahead_min: 60, env: e });
+/// 全部卡同一刻发布，按官方限额（纽约 12 月 23 日 11:00 = 16:00 UTC 是整点，美股、黄金、加密都有场次；提前 6 小时，所以 10:00 UTC 发布）。
+/// `spare`：另有一把备用 Key，来自另一个 App。
+fn listing(spare: bool) {
+    let mut e = env(&[
+        ("PREOPEN_MARKETS", "all"),
+        ("PREOPEN_US_HOURS", "23h"),
+        ("CORE_THREADS", "2"),
+        ("PREOPEN_LEVELS", "48x10"),
+        ("LIVE_ORDERS_PAGE", "150"),
+    ]);
+    e.push(("PREOPEN_AHEAD_MINUTES", "360".into()));
+    if spare {
+        e.push(("PREOPEN_API_KEY", "key-of-one-app".into()));
+        e.push(("PREOPEN_API_KEYS", "key-of-another-app".into()));
+    }
+    let mut r = Rig::prepare(Opts { at: utc(9, 57, 30), speed: 1.0, lag_ms: 5_000, ahead_min: 360, env: e });
+    *r.sim.limits.lock() = LOOSE;
     r.sim.latency_us.store(2_000, Ordering::Relaxed);
+    r.start();
+    r.wait("已发布的都挂上", 60, || r.sim.open().len() > 2_000 && r.eng().queue.is_empty());
+    let had = r.sim.open().len();
+    official(&r);
     let start = utc(16, 0, 0);
-    let listed = start - 60 * MIN + 5_000;
-    r.until(listed - 200);
+    let listed = start - 360 * MIN + 5_000;
+    r.until(listed - 1_000);
+    r.sim.st.lock().limited = 0;
     let on = |r: &Rig, level: u32| {
         r.pairs().iter().filter(|p| p.start_ms == start && p.level == level && p.placed_ms > 0).cloned().collect::<Vec<_>>()
     };
-    r.until(listed + 8_000);
+    r.until(listed + 9_000);
     let first = on(&r, 0);
     let mut late: Vec<i64> = first.iter().map(|p| p.placed_ms - listed).collect();
     late.sort_unstable();
-    println!(
-        "同一刻发布 {} 场，第一档全部挂上：发布后 {}～{} 毫秒；第 2 档 {} 场",
-        first.len(),
-        late.first().unwrap_or(&0),
-        late.last().unwrap_or(&0),
-        on(&r, 1).len()
-    );
+    let within = late.iter().filter(|x| **x < 700).count();
+    println!("\n{}：已挂 {had} 张；同一刻发布 {} 场，第一档两边都挂上：发布后 {} 毫秒起，{within} 场在 {} 毫秒内，最后一场 {} 毫秒；第 2 档 {} 场；被限流 {} 次",
+        if spare { "两个 App 的 Key" } else { "一个 App 的 Key" }, first.len(), late.first().unwrap_or(&0), late.get(within.saturating_sub(1)).unwrap_or(&0), late.last().unwrap_or(&0), on(&r, 1).len(), r.sim.st.lock().limited);
+    println!("  各场：{late:?}");
     table(
         &r,
         &[
@@ -214,11 +231,9 @@ fn listing() {
             Stage::Build,
             Stage::Sign,
             Stage::Persist,
-            Stage::PlaceQueue,
             Stage::PlaceWire,
             Stage::LocalPlace,
             Stage::PlaceAnswer,
-            Stage::SeenToPlaced,
         ],
     );
     println!("内存 {:.0} MB", memory_mb());

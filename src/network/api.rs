@@ -6,6 +6,7 @@
 //! - 其余（超时、断线、5xx、应答读不懂）：结果未知，绝不重新下单，只按订单哈希去查。
 
 use std::fmt;
+use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -131,6 +132,27 @@ impl Jwt {
     }
 }
 
+/// 分给一把 Key、还没轮到发的下单请求。轮到一个减一个；没发就算了的，丢掉时一起减。
+pub struct Pledge {
+    pub key: Arc<Key>,
+    left: AtomicI64,
+}
+
+impl Pledge {
+    /// 有一个轮到了（已经记进额度里）。
+    pub fn taken(&self) {
+        if self.left.fetch_sub(1, Relaxed) > 0 {
+            self.key.budget.pledged.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+impl Drop for Pledge {
+    fn drop(&mut self) {
+        self.key.budget.pledged.fetch_sub(self.left.load(Relaxed).max(0), Relaxed);
+    }
+}
+
 /// 一把接口 Key：自己的额度、自己的登录。
 pub struct Key {
     key: String,
@@ -141,7 +163,7 @@ pub struct Key {
     /// 最近一次登录失败：（时刻, 错误）。
     login_failed: parking_lot::Mutex<Option<(i64, ApiError)>>,
     /// 被拒绝访问、登录不上的 Key 停用到这个时刻（微秒）：这段时间里换别的 Key。
-    off_until: std::sync::atomic::AtomicI64,
+    off_until: AtomicI64,
     off_why: parking_lot::Mutex<String>,
     /// 接连被拒绝访问几次。
     denied: std::sync::atomic::AtomicU32,
@@ -520,6 +542,24 @@ impl Predict {
             .filter(|k| k.usable(now) && k.budget.cooling(group).is_none())
             .min_by_key(|k| k.budget.load(group))
             .unwrap_or_else(|| self.home())
+    }
+
+    /// 给一场的两边挑一把 Key：这一秒还排得下的优先，其次才比这一分钟谁更闲。挑中就先占上，
+    /// 免得同一刻发布的二十几场全挤到同一把上，后面的白等一秒。
+    pub fn pick_for_pair(&self) -> Pledge {
+        let now = self.clock.now_us();
+        let free = |k: &&Arc<Key>| k.usable(now) && k.budget.cooling(Group::Place).is_none();
+        let rank = |k: &&Arc<Key>| {
+            let room = k.budget.room();
+            (if room >= 2 { 0 } else { 2 - room }, k.budget.load(Group::Place))
+        };
+        let key = if self.keys.len() == 1 {
+            &self.keys[0]
+        } else {
+            self.keys.iter().filter(free).min_by_key(rank).unwrap_or_else(|| self.home())
+        };
+        key.budget.pledged.fetch_add(2, Relaxed);
+        Pledge { key: key.clone(), left: AtomicI64::new(2) }
     }
 
     /// 固定用一把 Key 的事（翻页读账户）：主 Key，它停用时换下一把。
@@ -1134,15 +1174,33 @@ mod tests {
     }
 
     #[test]
-    fn a_ready_key_carries_on_while_another_cools_down() {
+    fn a_burst_of_pairs_spreads_over_the_keys() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        let api = two_keys(&rt);
+        // 同一刻发布 23 场 = 46 个请求，一把 Key 一秒只能发 38 个
+        let mut picked: Vec<Pledge> = (0..23).map(|_| api.pick_for_pair()).collect();
+        let on = |p: &[Pledge], i: usize| p.iter().filter(|x| Arc::ptr_eq(&x.key, &api.keys()[i])).count();
+        assert_eq!((on(&picked, 0), on(&picked, 1)), (19, 4), "第一把排满了才用第二把，一场都不用等");
+        picked.extend((0..20).map(|_| api.pick_for_pair()));
+        assert!(on(&picked, 0).abs_diff(on(&picked, 1)) <= 1, "都排满以后平摊：{} {}", on(&picked, 0), on(&picked, 1));
+        // 轮到的、算了的都退干净
+        picked[0].taken();
+        picked[0].taken();
+        picked[0].taken();
+        drop(picked);
+        assert!(api.keys().iter().all(|k| k.budget.pledged.load(Relaxed) == 0 && k.budget.room() == 38));
+        // 停用的不分
+        api.keys()[0].put_aside(api.clock.now_us(), "测试");
+        assert!(Arc::ptr_eq(&api.pick_for_pair().key, &api.keys()[1]));
+        api.stop();
+    }
+
+    fn two_keys(rt: &tokio::runtime::Runtime) -> Predict {
         let limits = crate::network::pacer::Limits { trading: 0, general: 0, auto: true, base: 220, others: 0 };
-        let keys = vec!["主".to_string(), "备用".to_string()];
-        let wallet = Arc::new(Wallet::ephemeral(56));
-        let api = Predict::new(
+        Predict::new(
             "http://127.0.0.1:9",
-            &keys,
-            wallet,
+            &["主".to_string(), "备用".to_string()],
+            Arc::new(Wallet::ephemeral(56)),
             false,
             limits,
             50,
@@ -1151,7 +1209,13 @@ mod tests {
             rt.handle(),
             rt.handle(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn a_ready_key_carries_on_while_another_cools_down() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let api = two_keys(&rt);
         let picked = |g: Group| Arc::ptr_eq(api.pick_key(g), &api.keys()[1]);
         // 主 Key 下单被限流：下单、撤单都换到备用；读取类也不再用它
         api.keys()[0].budget.note_answer(Group::Place, 429, &hyper::HeaderMap::new());

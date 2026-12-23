@@ -107,8 +107,9 @@ pub struct State {
     pub mine: bool,
     /// 走新协议的卡。
     pub v2_cards: Vec<CardId>,
-    pub windows: HashMap<&'static str, (i64, u32)>,
-    pub second: (i64, u32),
+    /// 每把 Key 各算各的（当作每把都来自不同的 App）。
+    pub windows: HashMap<(String, &'static str), (i64, u32)>,
+    pub second: HashMap<String, (i64, u32)>,
     pub limited: usize,
     /// 不认识系列接口（模拟旧版接口）。
     pub no_series: bool,
@@ -424,7 +425,7 @@ impl Sim {
 
     // --- 限额 -------------------------------------------------------------------------------------------------
 
-    fn admit(&self, st: &mut State, kind: &'static str) -> (bool, Vec<(&'static str, String)>) {
+    fn admit(&self, st: &mut State, kind: &'static str, key: &str) -> (bool, Vec<(&'static str, String)>) {
         let (trade, general, second) = *self.limits.lock();
         let (name, limit) = if trading(kind) { ("trade", trade) } else { ("general", general) };
         let now = self.clock.now_us();
@@ -435,14 +436,15 @@ impl Sim {
         let post = matches!(kind, "place" | "remove" | "remove-hash");
         if post && second > 0 {
             let sec = now / 1_000_000;
-            if st.second.0 != sec {
-                st.second = (sec, 0);
+            let s = st.second.entry(key.to_string()).or_default();
+            if s.0 != sec {
+                *s = (sec, 0);
             }
-            st.second.1 += 1;
-            ok &= st.second.1 <= second;
+            s.1 += 1;
+            ok &= s.1 <= second;
         }
         if limit > 0 {
-            let w = st.windows.entry(name).or_insert((minute, 0));
+            let w = st.windows.entry((key.to_string(), name)).or_insert((minute, 0));
             if w.0 != minute {
                 *w = (minute, 0);
             }
@@ -489,7 +491,7 @@ impl Sim {
             let list = st.faults.entry(kind).or_default();
             let at = list.iter().position(|(on, _)| on.is_empty() || *on == slug);
             let fault = at.and_then(|i| list.remove(i)).map(|x| x.1);
-            let admit = self.admit(&mut st, kind);
+            let admit = self.admit(&mut st, kind, &key);
             (fault, admit)
         };
         let mut lost = false;

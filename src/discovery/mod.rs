@@ -472,7 +472,14 @@ async fn ask(eng: &Arc<Engine>, card: CardId, start: i64, class: Class) -> Resul
             d.missed.insert(slug, asked);
             Ok(None)
         }
-        Some(l) => Ok(Some((Arc::new(l), now, trip.done))),
+        Some(l) => {
+            // 早就发布了的也能学到发布延迟：刚启动就能对准下一次
+            if l.published_ms > 0 {
+                let entered = start - eng.live().config.preopen.timing(card, None).ahead_min * 60_000;
+                d.learn(card.get().cycle_ms(), start, entered, l.published_ms.min(now));
+            }
+            Ok(Some((Arc::new(l), now, trip.done)))
+        }
     }
 }
 
@@ -511,8 +518,9 @@ async fn probe(eng: &Arc<Engine>, job: Job) {
                 if missed_us > 0 {
                     delay_us = since_publish(eng, l.published_ms, missed_us);
                     eng.metrics.record_us(Stage::Publish, delay_us);
-                    let at = if l.published_ms > 0 { l.published_ms.min(now) } else { now };
-                    d.learn(card.get().cycle_ms(), start, job.entered, at);
+                    if l.published_ms <= 0 {
+                        d.learn(card.get().cycle_ms(), start, job.entered, now);
+                    }
                 }
                 found = Some((l, read_ms, read_at, missed_us));
             }
@@ -629,7 +637,7 @@ async fn full_scan(eng: Arc<Engine>) {
         .await;
 }
 
-/// 等下一场等了太久的卡：往后多看一段。每张卡隔几分钟才算一次。
+/// 等下一场等了太久的卡：往后多看一段。每张卡隔几分钟才算一次，一轮最多两张：整类市场停发时不能把读取额度吃光。
 fn gaps(eng: &Engine, live: &Live) -> Vec<CardId> {
     let now = eng.now();
     let windows = eng.disc.windows(eng, live);
@@ -641,15 +649,22 @@ fn gaps(eng: &Engine, live: &Live) -> Vec<CardId> {
         }
     }
     let ahead = |c: CardId| live.config.preopen.timing(c, None).ahead_min * 60_000;
-    let mut out = vec![];
+    let mut out: Vec<(i64, CardId)> = vec![];
     for (card, start) in firsts {
         let late = now - (start - ahead(card)) > GAP_MS + d.lag(Some(card.get().cycle_ms())).map_or(0, |l| l.2);
-        if late && now - d.gap_at.get(&card).copied().unwrap_or(0) >= GAP_MS {
-            d.gap_at.insert(card, now);
-            out.push(card);
+        let last = d.gap_at.get(&card).copied().unwrap_or(0);
+        if late && now - last >= GAP_MS {
+            out.push((last, card));
         }
     }
-    out
+    out.sort();
+    out.truncate(2);
+    out.into_iter()
+        .map(|(_, card)| {
+            d.gap_at.insert(card, now);
+            card
+        })
+        .collect()
 }
 
 // --- 已发布的场次 -----------------------------------------------------------------------------------------------------------
@@ -779,7 +794,6 @@ async fn rounds(eng: &Arc<Engine>, card: CardId, whole: bool) -> Result<bool, Ap
             d.scanned_at = read_ms;
             for l in &list {
                 d.keep(l, read_ms);
-                // 早就发布了的也能学到发布延迟：刚启动就能对准下一次
                 if l.published_ms > 0 {
                     let entered = l.start - live.config.preopen.timing(card, None).ahead_min * 60_000;
                     d.learn(card.get().cycle_ms(), l.start, entered, l.published_ms);

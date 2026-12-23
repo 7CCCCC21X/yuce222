@@ -18,7 +18,7 @@ use crate::market::rules::{candidate_problem, Window, PROTOCOL_WORDS};
 use crate::metrics::{Count, Stage};
 use crate::network::api::{ApiError, ErrKind, Placed};
 use crate::network::conn::Trip;
-use crate::network::pacer::{Class, Group};
+use crate::network::pacer::Class;
 use crate::order::book::Rid;
 use crate::order::pair::{Leg, LegState, Pair, Phase, Side};
 use crate::order::refusal::DUPLICATE_WORDS;
@@ -573,16 +573,17 @@ async fn attempt(eng: &Arc<Engine>, c: &Candidate) -> Result<Done, String> {
 /// 两边并发发出，记下应答，再收尾。
 async fn send_both(eng: &Arc<Engine>, c: &Candidate, id: Rid, v2: bool, bodies: Vec<Bytes>, ready: Duration) {
     let class = if c.fresh && c.level == 0 { Class::Fresh } else { Class::Normal };
-    let key = eng.api.pick_key(Group::Place).clone();
+    let pledge = eng.api.pick_for_pair();
     let handed = Instant::now();
     let gate = || {
+        pledge.taken();
         let live = eng.live();
         let st = eng.lock();
         let Some(p) = st.book.get(id).cloned() else { return Some("记录已经不在账本里，不发送".into()) };
         eng.judge(&st, &live, |j| j.before_send(&p, c.epoch))
     };
     let one = |side: Side, body: Bytes| {
-        let (key, gate) = (&key, &gate);
+        let (key, gate) = (&pledge.key, &gate);
         async move {
             let result = eng.api.place(key, v2, body, class, gate).await;
             if let Ok((_, trip)) = &result {

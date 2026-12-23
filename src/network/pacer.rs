@@ -300,6 +300,8 @@ pub struct Budget {
     cancel_soon: std::sync::atomic::AtomicBool,
     /// 正在等的第一档新单：别的请求先让一让。
     fresh_waiting: AtomicU32,
+    /// 已经分给这把 Key、还没轮到的下单请求。
+    pub pledged: AtomicI64,
     lines: [tokio::sync::Mutex<()>; 12],
     refusals: AtomicU64,
 }
@@ -329,6 +331,7 @@ impl Budget {
             reserve: AtomicU32::new(10),
             cancel_soon: false.into(),
             fresh_waiting: AtomicU32::new(0),
+            pledged: AtomicI64::new(0),
             lines: Default::default(),
             refusals: AtomicU64::new(0),
         }
@@ -656,6 +659,13 @@ impl Budget {
             self.orders.lock().per_min = orders.floor();
         }
         self.orders_apart.store(apart, Ordering::Relaxed);
+    }
+
+    /// 这一秒还能发几个下单请求（已经分给这把、还没轮到的也算占着）；负数 = 已经排到下一秒了。
+    pub fn room(&self) -> i64 {
+        let share = if self.cancel_soon.load(Ordering::Relaxed) { 14 } else { 19 };
+        let most = self.per_second() * share / 20;
+        most - self.trade.lock().posts(self.clock.now_us()) - self.pledged.load(Ordering::Relaxed)
     }
 
     /// 这一分钟用掉的比例（千分之）：几把 Key 里越小越闲。
