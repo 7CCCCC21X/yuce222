@@ -1,6 +1,7 @@
 //! 延迟统计：每个阶段单独一条，区分本地处理、网络和交易所处理，只记真实测到的数字。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use hdrhistogram::Histogram;
@@ -66,8 +67,37 @@ struct Series {
     last: u64,
 }
 
+/// 不好用耗时表示的事，数次数。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Count {
+    /// 撤单请求没成：超时、断线、5xx、被拒。
+    CancelFailed,
+    /// 没等到应答，换一条连接补发。
+    CancelResent,
+    /// 到签名到期都没能撤掉的单。
+    CancelMissed,
+    /// 比计划时刻提前写出去的撤单请求。
+    CancelEarly,
+    /// 下单结果未知的单。
+    PlaceUnknown,
+}
+
+impl Count {
+    pub const ALL: [Count; 5] = [Count::CancelFailed, Count::CancelResent, Count::CancelMissed, Count::CancelEarly, Count::PlaceUnknown];
+    pub const fn label(self) -> &'static str {
+        match self {
+            Count::CancelFailed => "撤单请求没成",
+            Count::CancelResent => "撤单换连接补发",
+            Count::CancelMissed => "到期前没撤掉的单",
+            Count::CancelEarly => "提前发出的撤单",
+            Count::PlaceUnknown => "下单结果未知",
+        }
+    }
+}
+
 pub struct Metrics {
     series: Vec<Mutex<Series>>,
+    counts: [AtomicU64; Count::ALL.len()],
     started: Instant,
 }
 
@@ -105,6 +135,7 @@ impl Default for Metrics {
                     })
                 })
                 .collect(),
+            counts: Default::default(),
             started: Instant::now(),
         }
     }
@@ -122,7 +153,18 @@ impl Metrics {
         s.last = us;
     }
 
+    pub fn add(&self, what: Count, n: u64) {
+        self.counts[what as usize].fetch_add(n, Ordering::Relaxed);
+    }
+    pub fn counted(&self, what: Count) -> u64 {
+        self.counts[what as usize].load(Ordering::Relaxed)
+    }
+
+    /// 负数记成 0；撤单比计划早一毫秒以上的另外数出来，不能混在“零误差”里。
     pub fn record_us(&self, stage: Stage, us: i64) {
+        if us < -1_000 && stage == Stage::CancelDrift {
+            self.add(Count::CancelEarly, 1);
+        }
         self.record(stage, Duration::from_micros(us.max(0) as u64));
     }
 

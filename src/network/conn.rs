@@ -267,33 +267,44 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
     }
 }
 
-/// 解析结果缓存：后台建连接时用，热路径不碰。
+/// 解析结果缓存：（什么时候解析的, 地址）。后台建连接时用，热路径不碰。成功过的结果一直留着。
 static DNS: LazyLock<Mutex<BTreeMap<String, (Instant, Vec<SocketAddr>)>>> = LazyLock::new(Default::default);
 
-async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    let key = format!("{host}:{port}");
-    if let Some((at, list)) = DNS.lock().get(&key) {
-        if at.elapsed() < DNS_TTL {
-            return Ok(list.clone());
-        }
+async fn look_up(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let mut list: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    list.sort_by_key(|a| a.is_ipv6()); // 谷歌云默认只有 IPv4 出口
+    if list.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "域名没有解析结果"));
     }
-    match tokio::net::lookup_host((host, port)).await {
-        Ok(found) => {
-            let mut list: Vec<SocketAddr> = found.collect();
-            list.sort_by_key(|a| a.is_ipv6()); // 谷歌云默认只有 IPv4 出口
-            if list.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "域名没有解析结果"));
+    DNS.lock().insert(format!("{host}:{port}"), (Instant::now(), list.clone()));
+    Ok(list)
+}
+
+/// 有以前的结果就先用，过期了在后台重新解析：解析服务器没反应时，不能让好好的地址也连不上。
+async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let known = DNS.lock().get(&format!("{host}:{port}")).cloned();
+    match known {
+        Some((at, list)) => {
+            if at.elapsed() >= DNS_TTL {
+                let host = host.to_string();
+                tokio::spawn(async move { look_up(&host, port).await.map(drop) });
             }
-            DNS.lock().insert(key, (Instant::now(), list.clone()));
             Ok(list)
         }
-        // 解析失败时用上次的结果
-        Err(e) => DNS.lock().get(&key).map(|(_, l)| l.clone()).ok_or(e),
+        None => look_up(host, port).await,
     }
 }
 
-async fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
-    let list = resolve(host, port).await?;
+/// 第 `nth` 次建连接：从不同的地址试起，几条连接不挤在同一个节点上，坏掉的节点也不会反复撞。
+fn spread(mut list: Vec<SocketAddr>, nth: usize) -> Vec<SocketAddr> {
+    let v4 = list.iter().take_while(|a| a.is_ipv4()).count();
+    let n = if v4 > 0 { v4 } else { list.len() };
+    list[..n].rotate_left(nth % n.max(1));
+    list
+}
+
+async fn dial(host: &str, port: u16, nth: usize) -> io::Result<TcpStream> {
+    let list = spread(resolve(host, port).await?, nth);
     let mut last = io::Error::new(io::ErrorKind::NotFound, "没有可用地址");
     for address in list.iter().take(4) {
         match tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(address)).await {
@@ -309,14 +320,17 @@ async fn dial(host: &str, port: u16) -> io::Result<TcpStream> {
             Err(_) => last = io::Error::new(io::ErrorKind::TimedOut, "连接超时"),
         }
     }
-    DNS.lock().remove(&format!("{host}:{port}")); // 下次重新解析
+    // 地址可能换了：下次在后台重新解析
+    if let Some((at, _)) = DNS.lock().get_mut(&format!("{host}:{port}")) {
+        *at = at.checked_sub(DNS_TTL).unwrap_or(*at);
+    }
     Err(last)
 }
 
 /// 经代理建立到目标的隧道。
-async fn tunnel(p: &Proxy, host: &str, port: u16) -> io::Result<TcpStream> {
+async fn tunnel(p: &Proxy, host: &str, port: u16, nth: usize) -> io::Result<TcpStream> {
     use base64::Engine;
-    let mut s = dial(&p.host, p.port).await?;
+    let mut s = dial(&p.host, p.port, nth).await?;
     let auth = p
         .auth
         .as_ref()
@@ -366,6 +380,7 @@ struct Conn {
     suspect: AtomicBool,
     timeouts: AtomicUsize,
     born: Instant,
+    born_ns: u64,
 }
 
 impl Conn {
@@ -378,11 +393,23 @@ impl Conn {
     }
 }
 
-async fn open(ep: &Endpoint) -> io::Result<Conn> {
+/// 多久探一次、探了多久没回音就算断。
+#[derive(Clone, Copy, Debug)]
+pub struct Beat {
+    pub every: Duration,
+    pub wait: Duration,
+}
+
+/// 一般通道。
+pub const CALM: Beat = Beat { every: Duration::from_secs(8), wait: Duration::from_secs(4) };
+/// 撤单通道：悄悄断掉的连接要尽快发现，不能等到点了才知道。
+pub const ALERT: Beat = Beat { every: Duration::from_millis(2_500), wait: Duration::from_millis(1_500) };
+
+async fn open(ep: &Endpoint, nth: usize, beat: Beat) -> io::Result<Conn> {
     let work = async {
         let tcp = match &ep.proxy {
-            Some(p) => tunnel(p, &ep.host, ep.port).await?,
-            None => dial(&ep.host, ep.port).await?,
+            Some(p) => tunnel(p, &ep.host, ep.port, nth).await?,
+            None => dial(&ep.host, ep.port, nth).await?,
         };
         let meter = Arc::new(Meter::default());
         let metered = Metered { io: tcp, meter: meter.clone() };
@@ -399,8 +426,8 @@ async fn open(ep: &Endpoint) -> io::Result<Conn> {
         let sender = if h2 {
             let (tx, conn) = http2::Builder::new(TokioExecutor::new())
                 .timer(TokioTimer::new())
-                .keep_alive_interval(Duration::from_secs(8))
-                .keep_alive_timeout(Duration::from_secs(4))
+                .keep_alive_interval(beat.every)
+                .keep_alive_timeout(beat.wait)
                 .keep_alive_while_idle(true)
                 .initial_stream_window_size(2 << 20)
                 .initial_connection_window_size(8 << 20)
@@ -418,13 +445,32 @@ async fn open(ep: &Endpoint) -> io::Result<Conn> {
             });
             Sender::H1(tokio::sync::Mutex::new(tx))
         };
-        Ok(Conn { sender, meter, suspect: AtomicBool::new(false), timeouts: AtomicUsize::new(0), born: Instant::now() })
+        Ok(Conn { sender, meter, suspect: AtomicBool::new(false), timeouts: AtomicUsize::new(0), born: Instant::now(), born_ns: nanos() })
     };
     tokio::time::timeout(CONNECT_TIMEOUT, work).await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "建立连接超时")))
 }
 
 trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
+
+/// 一次请求走哪条连接。
+#[derive(Default, Debug)]
+pub struct Route {
+    /// 尽量不走这一条（重发时换路）；0 = 随意。
+    pub avoid: AtomicUsize,
+    /// 不用现成的，新建一条。
+    fresh: bool,
+    /// 实际走了哪一条。
+    pub used: AtomicUsize,
+    /// 什么时候交出去的。
+    handed: AtomicU64,
+}
+
+impl Route {
+    pub fn fresh() -> Route {
+        Route { fresh: true, ..Default::default() }
+    }
+}
 
 /// 一条通道的运行状况。
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -445,6 +491,9 @@ pub struct Lane {
     endpoint: Endpoint,
     conns: RwLock<Vec<Arc<Conn>>>,
     want: usize,
+    beat: Beat,
+    /// 建过几次连接（含没建成的）：每次换一个地址试起。
+    dials: AtomicUsize,
     turn: AtomicUsize,
     handle: Handle,
     wake: tokio::sync::Notify,
@@ -458,11 +507,17 @@ pub struct Lane {
 impl Lane {
     /// 在 `handle` 指定的运行时上建立并维护 `want` 条连接。
     pub fn start(name: &'static str, endpoint: Endpoint, want: usize, handle: &Handle) -> Arc<Lane> {
+        Lane::start_with(name, endpoint, want, handle, CALM)
+    }
+
+    pub fn start_with(name: &'static str, endpoint: Endpoint, want: usize, handle: &Handle, beat: Beat) -> Arc<Lane> {
         let lane = Arc::new(Lane {
             name,
             endpoint,
             conns: RwLock::new(vec![]),
             want,
+            beat,
+            dials: AtomicUsize::new(0),
             turn: AtomicUsize::new(0),
             handle: handle.clone(),
             wake: tokio::sync::Notify::new(),
@@ -515,40 +570,67 @@ impl Lane {
         }
     }
 
-    /// 轮流取一条现成连接。
+    /// 轮流取一条现成连接；最近明显没动静的排在后面。
     fn pick(&self, skip: &[usize]) -> Option<Arc<Conn>> {
         let conns = self.conns.read();
         let n = conns.len();
         let start = self.turn.fetch_add(1, Ordering::Relaxed);
+        // 正常的连接至少每次探活都会收到回音：比最新鲜的一条安静出两轮以上的，多半已经断了
+        let heard = |c: &Conn| c.meter.last_rx.load(Ordering::Relaxed).max(c.born_ns);
+        let newest = conns.iter().filter(|c| c.usable()).map(|c| heard(c)).max().unwrap_or(0);
+        let quiet = (self.beat.every + self.beat.wait).as_nanos() as u64;
         let mut busy = None;
+        let mut stale = None;
         for i in 0..n {
             let c = &conns[(start + i) % n];
             if skip.contains(&(Arc::as_ptr(c) as usize)) || !c.usable() {
                 continue;
             }
             match &c.sender {
+                Sender::H2(_) if heard(c) + quiet < newest => stale = Some(c.clone()),
                 Sender::H2(_) => return Some(c.clone()),
                 Sender::H1(m) if m.try_lock().is_ok() => return Some(c.clone()),
                 Sender::H1(_) => busy = Some(c.clone()),
             }
         }
         // HTTP/1 的连接都忙着：没到上限就新建，否则排队
-        if n < 16 {
-            None
+        if stale.is_some() || conns.iter().filter(|c| c.usable()).count() < 16 {
+            stale
         } else {
             busy
         }
     }
 
+    /// 走这条路的请求是什么时候写进套接字的。
+    pub fn written(&self, route: &Route) -> Option<Instant> {
+        let spot = route.used.load(Ordering::Relaxed);
+        let conns = self.conns.read();
+        let conn = conns.iter().find(|c| Arc::as_ptr(c) as usize == spot)?;
+        conn.meter.first_write(route.handed.load(Ordering::Relaxed)).map(from_nanos)
+    }
+
+    /// 这条连接可疑（对方回了别的连接、它却没有动静）：不再用于新请求。
+    pub fn doubt(&self, spot: usize, since: Instant) {
+        let since = since.saturating_duration_since(*BOOT).as_nanos() as u64;
+        for c in self.conns.read().iter().filter(|c| Arc::as_ptr(c) as usize == spot) {
+            if c.meter.last_rx.load(Ordering::Relaxed) < since {
+                c.suspect.store(true, Ordering::Relaxed);
+                self.wake.notify_one();
+            }
+        }
+    }
+
     async fn connect(&self) -> Result<Arc<Conn>, NetError> {
-        let ep = self.endpoint.clone();
+        let (ep, beat, nth) = (self.endpoint.clone(), self.beat, self.dials.fetch_add(1, Ordering::Relaxed));
         // 连接的读写任务要留在本通道的运行时上
-        let made = self.handle.spawn(async move { open(&ep).await }).await;
+        let made = self.handle.spawn(async move { open(&ep, nth, beat).await }).await;
         match made {
             Ok(Ok(c)) => {
                 let c = Arc::new(c);
                 self.opened.fetch_add(1, Ordering::Relaxed);
-                self.conns.write().push(c.clone());
+                let mut conns = self.conns.write();
+                conns.retain(|c| c.usable()); // 没有保活任务的通道靠这里清掉断了的
+                conns.push(c.clone());
                 Ok(c)
             }
             Ok(Err(e)) => {
@@ -570,11 +652,30 @@ impl Lane {
         body: Bytes,
         wait: Duration,
     ) -> Result<Answer, NetError> {
+        self.send_by(method, path, headers, body, wait, &Route::default()).await
+    }
+
+    /// 同上，另外说明避开哪条连接，并记下用了哪条。
+    pub async fn send_by(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&'static str, String)],
+        body: Bytes,
+        wait: Duration,
+        route: &Route,
+    ) -> Result<Answer, NetError> {
         let called = Instant::now();
         let deadline = called + wait;
         let h1 = self.endpoint.scheme == Scheme::Http;
         // 试过的连接，按地址记
         let mut tried: Vec<usize> = vec![];
+        // 只有一条可用时，要避开的那条也比没有强
+        let avoid = route.avoid.load(Ordering::Relaxed);
+        if avoid != 0 && self.conns.read().iter().filter(|c| c.usable()).count() > 1 {
+            tried.push(avoid);
+        }
+        let mut fresh = route.fresh;
         let mut cold = false;
         let build = |h2: bool| {
             let mut b = hyper::Request::builder().method(method);
@@ -592,7 +693,7 @@ impl Lane {
             b.body(Full::new(body.clone())).map_err(|e| not_sent(format!("请求内容有误：{e}")))
         };
         loop {
-            let conn = match self.pick(&tried) {
+            let conn = match (!std::mem::take(&mut fresh)).then(|| self.pick(&tried)).flatten() {
                 Some(c) => c,
                 None => {
                     cold = true;
@@ -612,13 +713,15 @@ impl Lane {
             debug_assert!(!(h1 && is_h2));
             let request = build(is_h2)?;
             let queued = nanos();
+            route.used.store(Arc::as_ptr(&conn) as usize, Ordering::Relaxed);
+            route.handed.store(queued, Ordering::Relaxed);
             match tokio::time::timeout(left, exchange(&conn, request)).await {
                 Ok(Ok((status, headers, head, body))) => {
                     conn.timeouts.store(0, Ordering::Relaxed);
                     let wire = conn.meter.first_write(queued).map_or(head, |t| from_nanos(t).min(head));
                     return Ok(Answer { status, headers, body, trip: Trip { called, wire, head, done: Instant::now(), cold } });
                 }
-                Ok(Err(e)) if e.fault == Fault::NotSent && tried.len() < 3 => {
+                Ok(Err(e)) if e.fault == Fault::NotSent && tried.len() < 4 => {
                     // 确定没发出去：换一条连接再发
                     self.wake.notify_one();
                     tried.push(Arc::as_ptr(&conn) as usize);

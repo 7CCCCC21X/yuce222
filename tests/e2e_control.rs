@@ -7,7 +7,7 @@ use common::rig::{env, Opts, Rig, KEY, MAKER, NOON};
 use common::sim::{Fault, Sim, E18};
 use preopen::app::App;
 use preopen::control::{Changes, Pick};
-use preopen::order::pair::{Outcome, Pair, Phase};
+use preopen::order::pair::{LegState, Outcome, Pair, Phase};
 use preopen::util::num::Usd;
 
 const MIN: i64 = 60_000;
@@ -369,4 +369,95 @@ fn a_new_protocol_win_is_redeemed_through_the_gateway() {
     let gateway = r.eng().wallet.contracts.predict_gateway;
     let raw = r.sim.st.lock().raw_tx[0].clone();
     assert!(raw.windows(20).any(|w| w == gateway.as_slice()), "发给 Gateway 合约");
+}
+
+/// 账本文件里现在的内容。
+fn on_disk(r: &Rig) -> std::collections::BTreeMap<String, String> {
+    let c = rusqlite::Connection::open(r.dir.path().join("preopen.sqlite3")).unwrap();
+    let mut q = c.prepare("SELECT slug, body FROM pairs").unwrap();
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+#[test]
+fn a_lost_key_never_touches_the_real_ledger() {
+    let mut r = rig(60.0, &[]);
+    r.wait("挂上", 20, || r.sim.open().len() >= 10);
+    r.stop();
+    let (before, resting, good) = (on_disk(&r), r.sim.open().len(), r.env.clone());
+    assert!(before.values().any(|b| b.contains("\"open\"")));
+    // 忘了放私钥、私钥抄错、账户地址写错：都打不开账户，但绝不能把真实账本当成模拟的去“撤”
+    for (name, value) in [("PREDICT_PRIVATE_KEY", ""), ("PREDICT_PRIVATE_KEY", "0x1234"), ("PREDICT_ACCOUNT", "不是地址")] {
+        r.env.insert(name.into(), value.into());
+        r.start();
+        let eng = r.eng();
+        assert!(!eng.closed.is_empty(), "{name}={value}");
+        r.pass(3 * MIN); // 期间有场次过了撤单时间
+        assert_eq!(on_disk(&r), before, "{name}={value}：账本一个字都不能改");
+        assert!(r.sim.seen("remove").is_empty() && r.sim.seen("remove-hash").is_empty(), "什么都没发");
+        let told = eng.notes.recent(5).iter().any(|n| n.text.contains("账户没有打开") && n.text.contains("撤不了"));
+        assert!(told, "{:?}", eng.notes.recent(5));
+        assert!(eng.cancel_alive(), "看门狗不会反复重启它");
+        r.stop();
+        r.env = good.clone();
+    }
+    assert!(r.sim.open().len() <= resting);
+    // 打不开时按暂停：说清楚没撤成，并且记下来
+    r.env.insert("PREDICT_PRIVATE_KEY".into(), "".into());
+    r.start();
+    let said = r.block(r.app().control.pause("测试"));
+    assert!(said.contains("一张单都没撤"), "{said}");
+    assert!(r.app().control.resume("测试", true).is_err());
+    r.stop();
+    // 改好以后：接管原来的单，不重复挂；刚才按的暂停还算数
+    r.env = good;
+    r.start();
+    r.wait("接管后按暂停撤掉", 20, || r.sim.open().is_empty());
+    r.app().control.resume("测试", true).unwrap();
+    r.wait("恢复挂单", 20, || r.sim.open().len() >= 6);
+    let a = common::life::audit(&r);
+    assert!(a.wrong.is_empty(), "{:?}", a.wrong);
+}
+
+#[test]
+fn a_ledger_belongs_to_one_account_and_one_mode() {
+    let mut r = rig(60.0, &[]);
+    r.wait("挂上", 20, || r.sim.open().len() >= 4);
+    r.stop();
+    let (before, good) = (on_disk(&r), r.env.clone());
+    // 换了钱包，旧账户的单还没结清
+    r.env.insert("PREDICT_PRIVATE_KEY".into(), format!("0x{}", "02".repeat(32)));
+    r.start();
+    assert!(r.eng().closed.contains(common::rig::MAKER), "{}", r.eng().closed);
+    assert_eq!(on_disk(&r), before);
+    r.stop();
+    // 模拟运行指到了真实账本
+    r.env = good.clone();
+    r.env.insert("DRY_RUN".into(), "true".into());
+    r.env.insert("PREOPEN_DRY_DB".into(), good["PREOPEN_DB"].clone());
+    r.start();
+    assert!(r.eng().closed.contains("不能混用"), "{}", r.eng().closed);
+    assert_eq!(on_disk(&r), before);
+    r.stop();
+    r.env = good;
+    r.start();
+    assert!(r.eng().closed.is_empty());
+}
+
+#[test]
+fn a_crash_in_the_middle_of_placing_leaves_nothing_unattended() {
+    let r = rig(60.0, &[]);
+    r.wait("挂上", 20, || r.sim.open().len() >= 4);
+    let n = r.eng().panics();
+    r.eng().bells.trip_up.store(true, std::sync::atomic::Ordering::Relaxed);
+    r.wait("崩溃一次", 30, || r.eng().panics() == n + 1);
+    r.wait("位置还回来了", 5, || r.eng().lock().placing.is_empty() && r.eng().queue.status().running == 0);
+    let odd = |r: &Rig| r.pairs().iter().filter(|p| p.reason.contains("中途出错")).cloned().collect::<Vec<_>>();
+    assert_eq!(odd(&r).len(), 1, "留着记录、交给撤单循环核对");
+    assert!(odd(&r)[0].legs().all(|(_, l)| l.state == LegState::Unknown));
+    assert!(r.eng().notes.recent(10).iter().any(|n| n.text.contains("崩溃")));
+    // 别的场次照挂；这一场等签名过期后确认从未下成
+    let (had, slug) = (r.pairs().len(), odd(&r)[0].slug.clone());
+    r.wait("接着挂别的", 30, || r.pairs().len() > had + 1);
+    r.wait("核对清楚", 60, || r.pair(&slug).is_some_and(|p| p.accounted));
 }

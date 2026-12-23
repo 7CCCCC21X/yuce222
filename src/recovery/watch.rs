@@ -40,6 +40,10 @@ fn looks(eng: &Engine) -> Vec<Look> {
     };
     let since = |at: i64| if at > 0 { at } else { eng.started_ms };
     let why = |t: &str| if t.is_empty() { String::new() } else { format!("（{t}）") };
+    if !eng.closed.is_empty() {
+        // 启动时说过一次；一直没人处理就每小时再说
+        return vec![Look { kind: "closed", good: eng.started_ms, after: AGAIN_MS, words: eng.closed_words(), back: "" }];
+    }
     let mut out = vec![];
     let failing = eng.store.failing();
     out.push(Look {
@@ -79,14 +83,38 @@ fn looks(eng: &Engine) -> Vec<Look> {
     out
 }
 
+/// 哪把接口 Key 不能用了：马上说，好了也说一声。只有一把时由“登录”那一项管。
+fn check_keys(eng: &Engine, out: &mut HashMap<usize, i64>) {
+    let (now, us, keys) = (eng.now(), eng.clock.now_us(), eng.api.keys());
+    for (i, k) in keys.iter().enumerate().filter(|_| keys.len() > 1) {
+        let name = if i == 0 { "主 Key".to_string() } else { format!("备用 Key {i}") };
+        if let Some(why) = k.off(us) {
+            out.insert(i, now);
+            eng.notes.tell_every(
+                &format!("key:{i}"),
+                AGAIN_MS,
+                format!("⚠️ 接口{name}用不了，先停用它、改用别的 Key，每分钟再试一次：{why}。到 Predict 后台看看它是不是被删了或停了"),
+            );
+        } else if out.get(&i).is_some_and(|at| now - at > 180_000) {
+            out.remove(&i);
+            eng.notes.forget(&format!("key:{i}"));
+            eng.notes.tell(&format!("key:back:{i}"), format!("✅ 接口{name}恢复了"));
+        }
+    }
+}
+
 pub async fn run(eng: Arc<Engine>) {
     // 说过的：（说的时刻, 从什么时候停的）
     let mut told: HashMap<&'static str, (i64, i64)> = HashMap::new();
     let mut last: HashMap<&'static str, i64> = HashMap::new();
+    let mut keys = HashMap::new();
     while !eng.stopping() {
         eng.ring_or(&eng.bells.watch, 30_000).await;
         if eng.stopping() {
             return;
+        }
+        if eng.closed.is_empty() {
+            check_keys(&eng, &mut keys);
         }
         let now = eng.now();
         for l in looks(&eng) {

@@ -11,12 +11,12 @@ fn slug(start: i64) -> String {
     format!("btc-updown-5m-{}", start / 1000)
 }
 
-/// 盯住一场：10 分钟后开场的那场，启动后 1 秒发布。
+/// 盯住一场：10 分钟后开场的那场，启动后半分钟发布（机器忙的时候启动也要一会儿）。
 fn one(extra: &[(&'static str, &str)]) -> (Opts, String, i64) {
     let start = NOON + 10 * MIN;
     let mut e = env(&[("PREOPEN_AHEAD_MINUTES", "10")]);
     e.extend(env(extra));
-    (Opts { at: NOON - 2_000, speed: 60.0, lag_ms: 3_000, ahead_min: 10, env: e }, slug(start), start)
+    (Opts { at: NOON - 27_000, speed: 60.0, lag_ms: 3_000, ahead_min: 10, env: e }, slug(start), start)
 }
 
 fn placed(r: &Rig, s: &str) -> bool {

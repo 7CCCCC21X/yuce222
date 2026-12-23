@@ -3,7 +3,6 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
@@ -76,7 +75,7 @@ pub fn look_soon(eng: &Arc<Engine>, window: Arc<str>, market_id: Arc<str>) {
     let me = eng.clone();
     eng.spawn(&eng.core, "看排队位置", async move {
         for _ in 0..5 {
-            me.clock.sleep(Duration::from_secs(1)).await;
+            me.ring_or(&me.bells.never, 1_000).await;
             let asked = me.now();
             let answer = me.api.orderbook(&market_id).await;
             let took = me.now() - asked;

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use zeroize::Zeroize;
 
 use super::preopen::PreopenSettings;
-use super::read::{bounded_int, bounded_usd, get, is_on, lower, not_off, Env};
+use super::read::{bounded_int, bounded_usd, get, is_on, lower, not_off, plain_switch, Env};
 use crate::market::cards::{CardId, CARDS};
 use crate::market::Calendar;
 use crate::util::num::Usd;
@@ -311,8 +311,10 @@ impl Config {
                 return Err(format!("{name} 不是口令哈希：先运行 predict-preopen hash-password 生成，再把整行粘进来"));
             }
         }
-        if bind.is_some_and(|b| !b.ip().is_loopback()) && password_hash.is_empty() {
-            return Err("WEB_BIND 不是本机地址时必须先设置 WEB_PASSWORD_HASH".into());
+        if bind.is_some_and(|b| !b.ip().is_loopback()) && (password_hash.is_empty() || !is_on(env, "WEB_ALLOW_PLAIN")) {
+            return Err("WEB_BIND 不是本机地址：口令会不加密地在网上传。远程访问请照部署说明用 Tailscale、Cloudflare 隧道或 Caddy；\
+                        确实只在可信的内网里用，就设好 WEB_PASSWORD_HASH，并写上 WEB_ALLOW_PLAIN=on"
+                .into());
         }
         let web = WebAuth {
             bind,
@@ -362,7 +364,8 @@ impl Config {
             preopen_max_daily_loss: bounded_usd(env, "PREOPEN_MAX_DAILY_LOSS_USD", "0", 0, 100_000_000)?,
             card_max_daily_loss: bounded_usd(env, "PREOPEN_CARD_MAX_DAILY_LOSS_USD", "0", 0, 100_000_000)?,
             card_lines: card_lines(env)?,
-            auto_redeem: not_off(env, "LIVE_AUTO_REDEEM"),
+            // 会发链上交易：值写得看不懂时按关
+            auto_redeem: not_off(env, "LIVE_AUTO_REDEEM") && plain_switch(env, "LIVE_AUTO_REDEEM"),
             redeem_min: bounded_usd(env, "LIVE_REDEEM_MIN_USD", "0", 0, 1000)?,
             redeem_all: is_on(env, "LIVE_REDEEM_ALL"),
             redeem_max_gwei_milli: gwei,
@@ -475,6 +478,17 @@ impl Config {
             return format!("LIVE_CONFIRM 写的地址和实际下单地址 {maker} 不一致，不下单");
         }
         String::new()
+    }
+
+    /// 真实环境下账户打不开的原因：没有可用的私钥。这时账本里的单撤不了也查不了，绝不能当成模拟运行去处理。
+    pub fn closed(&self) -> Option<String> {
+        (!self.dry_run && self.secrets.private_key.is_none()).then(|| {
+            if self.safe.is_empty() {
+                "没有配置 PREDICT_PRIVATE_KEY".into()
+            } else {
+                format!("PREDICT_PRIVATE_KEY、PREDICT_ACCOUNT 或 PREDICT_CHAIN_ID 填得不对，见安全模式的说明：{}", self.safe.replace('\n', "；"))
+            }
+        })
     }
 
     /// 一张卡实际生效的止损线；0 = 不设。

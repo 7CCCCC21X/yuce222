@@ -27,17 +27,30 @@ impl fmt::time::FormatTime for Beijing {
     }
 }
 
+/// 写出去之前再过一遍脱敏：私钥、Key、令牌不管从哪条日志里冒出来都写不进磁盘。在写日志的线程里做，不占交易线程。
+struct Masked<W>(W);
+
+impl<W: std::io::Write> std::io::Write for Masked<W> {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(preopen::util::text::redact(&String::from_utf8_lossy(line)).as_bytes())?;
+        Ok(line.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// 日志写到标准输出（journald 收）和按天滚动的文件；都在单独线程写，交易线程不等磁盘。
 fn logging(env: &Env, ring: Arc<LogRing>) -> Vec<tracing_appender::non_blocking::WorkerGuard> {
     let filter = EnvFilter::try_new(env.get("LOG_LEVEL").map_or("info", String::as_str)).unwrap_or_else(|_| EnvFilter::new("info"));
-    let (out, guard) = tracing_appender::non_blocking(std::io::stdout());
+    let (out, guard) = tracing_appender::non_blocking(Masked(std::io::stdout()));
     let mut guards = vec![guard];
     let file = env.get("LOG_DIR").filter(|d| !d.trim().is_empty()).and_then(|dir| {
         let keep = env.get("LOG_KEEP_DAYS").and_then(|k| k.parse().ok()).unwrap_or(14);
         let roll = tracing_appender::rolling::Builder::new().rotation(tracing_appender::rolling::Rotation::DAILY).filename_prefix("preopen").filename_suffix("log").max_log_files(keep);
         match roll.build(dir) {
             Ok(a) => {
-                let (w, g) = tracing_appender::non_blocking(a);
+                let (w, g) = tracing_appender::non_blocking(Masked(a));
                 guards.push(g);
                 Some(fmt::layer().with_timer(Beijing).with_ansi(false).with_target(false).with_writer(w))
             }
@@ -73,6 +86,10 @@ fn run(env: Env) -> Result<(), String> {
     let odd = preopen::config::names::unknown(&first.env);
     if !odd.is_empty() {
         app.eng.notes.tell("env:unknown", format!("⚠️ 配置里有不认识的变量，写了也不起作用：{}", odd.join("、")));
+    }
+    let odd = preopen::config::names::odd_switches(&first.env);
+    if !odd.is_empty() {
+        app.eng.notes.tell("env:switch", format!("⚠️ 这些开关的值看不懂（要写 on 或 off）：{}", odd.join("、")));
     }
     let side = app.side().clone();
     if let Some(bind) = first.web.bind {
@@ -133,6 +150,9 @@ fn notify_alive(app: &App) {
 }
 
 fn main() -> ExitCode {
+    // 内存里有私钥：崩溃时不写转储，同一账户的别的进程也不能来读
+    // SAFETY: 只设置本进程的一个标志。
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut file = None;
     if args.first().is_some_and(|a| a == "--env") {
@@ -143,7 +163,8 @@ fn main() -> ExitCode {
         }
         file = Some(PathBuf::from(args.remove(0)));
     }
-    let rehearse = args.iter().position(|a| a == "--rehearse").map(|i| args.remove(i)).is_some();
+    let mut flag = |name: &str| args.iter().position(|a| a == name).map(|i| args.remove(i)).is_some();
+    let (rehearse, account) = (flag("--rehearse"), flag("--account"));
     let command = args.first().map_or("run", String::as_str).to_string();
     let arg = |i: usize| args.get(i).map(PathBuf::from);
     let need = |i: usize, what: &str| arg(i).ok_or_else(|| format!("少了{what}\n\n{}", cli::USAGE));
@@ -160,7 +181,7 @@ fn main() -> ExitCode {
         "verify" => need(1, "要检查的文件").and_then(|p| cli::verify_file(&p)),
         _ => cli::environment(file.as_deref()).and_then(|env| match command.as_str() {
             "run" => run(env),
-            "check" => cli::check(&env),
+            "check" => cli::check(&env, account),
             "check-config" => cli::check_config(&env),
             "next-cancel" => cli::next_cancel(&env),
             "ledger-path" => {

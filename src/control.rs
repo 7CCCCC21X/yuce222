@@ -173,12 +173,14 @@ impl Control {
         let enabled = config.preopen.enabled;
         let (_, changed) = eng.set_live(config);
         eng.lock().gate.winding = !enabled;
-        if changed {
-            eng.queue.clear();
-            eng.disc.reset_verdicts();
-            adopt(eng);
+        if eng.closed.is_empty() {
+            if changed {
+                eng.queue.clear();
+                eng.disc.reset_verdicts();
+                adopt(eng);
+            }
+            eng.check_stops();
         }
-        eng.check_stops();
         for b in [&eng.bells.cancel, &eng.bells.scan, &eng.bells.place, &eng.bells.account, &eng.bells.watch] {
             b.notify_one();
         }
@@ -191,9 +193,25 @@ impl Control {
 
     // --- 暂停、恢复、撤单 -------------------------------------------------------------------------------------
 
+    /// 账户没有打开时，动不了任何一张单。
+    fn shut(&self) -> Result<(), String> {
+        if self.eng.closed.is_empty() {
+            Ok(())
+        } else {
+            Err(self.eng.closed_words())
+        }
+    }
+
     async fn pause_with(&self, who: &str, emergency: bool) -> String {
         let eng = &self.eng;
         let pause = Pause { why: format!("{who}操作"), at: eng.now(), emergency };
+        if let Err(why) = self.shut() {
+            // 记下来：账户打开之后也不会接着挂
+            eng.lock().gate.paused = Some(pause.clone());
+            eng.store.set("paused", Some(&pause.to_json()));
+            self.note(who, if emergency { "紧急停止" } else { "暂停预挂" });
+            return format!("⚠️ 但一张单都没撤。{why}");
+        }
         // 记下暂停和选出要撤的在同一次加锁里：撤单循环不会同时再撤一遍
         let set = |st: &mut State| {
             st.gate.paused = Some(pause.clone());
@@ -248,6 +266,7 @@ impl Control {
 
     /// 恢复挂单。紧急停止、账户停机要明确确认（`confirm`），免得顺手点掉。
     pub fn resume(&self, who: &str, confirm: bool) -> Result<String, String> {
+        self.shut()?;
         let eng = &self.eng;
         let mut lifted = vec![];
         {
@@ -279,6 +298,9 @@ impl Control {
 
     /// 撤掉一部分挂单，不改变暂停状态（还没到截止时间的会按设置重新挂）。
     pub async fn cancel(&self, who: &str, pick: Pick) -> String {
+        if let Err(why) = self.shut() {
+            return why;
+        }
         let eng = &self.eng;
         let rows: Vec<Rid> = {
             let st = eng.lock();
@@ -294,12 +316,14 @@ impl Control {
 
     /// 领取已结算的持仓。
     pub async fn redeem(&self, who: &str) -> Result<redeem::Summary, String> {
+        self.shut()?;
         self.note(who, "手动领取");
         redeem::round(&self.eng, true).await
     }
 
     /// 处理账本里没有的预挂单：`remove` = 撤掉它们，否则只是不再拦着新挂。
     pub async fn settle_foreign(&self, who: &str, remove: bool) -> Result<String, String> {
+        self.shut()?;
         let eng = &self.eng;
         let list: Vec<Stranger> = eng.lock().gate.snap.strangers.iter().filter(|s| s.ours).cloned().collect();
         if list.is_empty() {

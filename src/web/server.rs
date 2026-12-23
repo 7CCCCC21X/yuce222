@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::IntoFuture;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Query, Request, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use super::auth::{verify_password, Role, Session, Sessions};
+use super::auth::{verify_password, Role, Session, Sessions, FREE_TRIES};
 use super::system::Probe;
 use super::view;
 use crate::config::{keys, WebAuth};
@@ -30,7 +30,11 @@ use crate::review::{self, Archived, Filter, Week};
 use crate::util::time::beijing;
 
 const COOKIE: &str = "preopen_sid";
-const SESSIONS: &str = "web_sessions";
+/// 登录过的设备的编号，只在登录时带上。
+const DEVICE: &str = "preopen_device";
+pub const SESSIONS: &str = "web_sessions";
+/// 登录最多排队这么久。
+const LOGIN_WAIT: Duration = Duration::from_secs(3);
 /// 状态推送的间隔。
 const PUSH: Duration = Duration::from_millis(1_000);
 
@@ -63,7 +67,7 @@ impl Web {
             control,
             logs,
         };
-        web.sessions.load(saved, web.control.eng.now());
+        web.sessions.load(saved, web.control.eng.now(), &web.auth.user, &web.auth.password_hash, &web.auth.viewer_hash);
         web.probe.sample(web.data_dir().as_path());
         Arc::new(web)
     }
@@ -115,10 +119,10 @@ impl Web {
     }
 }
 
-fn cookie(headers: &HeaderMap) -> Option<String> {
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| {
         let (k, v) = kv.trim().split_once('=')?;
-        (k == COOKIE).then(|| v.to_string())
+        (k == name).then(|| v.to_string())
     })
 }
 
@@ -146,12 +150,13 @@ async fn guard(State(web): State<Shared>, req: Request, next: Next) -> Response 
 /// 登录后才能用的接口；改动类的还要管理员、同源和校验码。
 async fn signed_in(State(web): State<Shared>, mut req: Request, next: Next) -> Response {
     let now = web.eng().now();
-    let Some(session) = cookie(req.headers()).and_then(|t| web.sessions.find(&t, now)) else {
+    let Some(session) = cookie(req.headers(), COOKIE).and_then(|t| web.sessions.find(&t, now)) else {
         return say(StatusCode::UNAUTHORIZED, "请先登录");
     };
     if req.method() != Method::GET {
         let text = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-        if session.role != Role::Admin {
+        // 退出登录谁都可以
+        if session.role != Role::Admin && req.uri().path() != "/api/logout" {
             return say(StatusCode::FORBIDDEN, "只读账号不能操作");
         }
         if text("x-csrf") != session.csrf {
@@ -166,21 +171,39 @@ async fn signed_in(State(web): State<Shared>, mut req: Request, next: Next) -> R
     next.run(req).await
 }
 
-async fn login(State(web): State<Shared>, headers: HeaderMap, Json(v): Json<Value>) -> Response {
+/// 请求从哪里来。直接连上的看对端地址；从本机的隧道或反向代理来的，看它转告的最后一个地址
+/// （前面的可能是对方自己写上去的）。
+fn address(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    let told = headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).last().and_then(|v| v.rsplit(',').next()?.trim().parse().ok());
+    told.filter(|_| peer.ip().to_canonical().is_loopback()).unwrap_or(peer.ip())
+}
+
+async fn login(State(web): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(v): Json<Value>) -> Response {
     let now = web.eng().now();
-    let wait = web.sessions.wait_ms(now);
-    if wait > 0 {
-        return say(StatusCode::TOO_MANY_REQUESTS, format!("连续输错太多次，{} 秒后再试", wait / 1000 + 1));
-    }
     if web.auth.password_hash.is_empty() {
         return say(StatusCode::SERVICE_UNAVAILABLE, "还没有设置口令：在服务器上运行 predict-preopen hash-password，把结果写进 WEB_PASSWORD_HASH");
     }
+    let at = address(peer, &headers);
+    let from = web.sessions.source(cookie(&headers, DEVICE).as_deref(), at, now);
+    let fails = match web.sessions.begin(&from, now) {
+        Ok(n) => n,
+        Err(wait) => return say(StatusCode::TOO_MANY_REQUESTS, format!("连续输错太多次，{} 秒后再试", wait / 1000 + 1)),
+    };
+    if fails >= FREE_TRIES {
+        web.eng().notes.tell("web:guess", format!("⚠️ 有人连续输错控制台口令（来自 {at}，第 {fails} 次），这个来源要等一会儿才能再试。不是你的话，检查一下控制台是不是暴露在公网上"));
+    }
+    // 同时只算一个哈希，排不上的直接请他稍后再来：不能让一堆登录请求吃光内存
+    let line = if from.known { &web.sessions.known } else { &web.sessions.strangers };
+    let Ok(Ok(turn)) = tokio::time::timeout(LOGIN_WAIT, line.clone().acquire_owned()).await else {
+        return say(StatusCode::SERVICE_UNAVAILABLE, "登录的人太多，稍后再试");
+    };
     let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let (user, password) = (text("user"), text("password"));
     let (admin, viewer) = (web.auth.password_hash.clone(), web.auth.viewer_hash.clone());
     let right_user = user == web.auth.user;
-    // 算哈希要几十毫秒，放到专门的线程；用户名不对也照算，时间上看不出差别
+    // 算哈希要一两百毫秒，放到专门的线程；用户名不对也照算，时间上看不出差别
     let role = tokio::task::spawn_blocking(move || {
+        let _turn = turn; // 浏览器中途断开也要算完才放下一个进来
         if verify_password(&password, &admin) {
             Some(Role::Admin)
         } else if !viewer.is_empty() && verify_password(&password, &viewer) {
@@ -192,19 +215,25 @@ async fn login(State(web): State<Shared>, headers: HeaderMap, Json(v): Json<Valu
     .await
     .unwrap_or(None)
     .filter(|_| right_user);
-    web.sessions.note_try(role.is_some(), now);
     let Some(role) = role else {
-        tracing::warn!("控制台登录失败");
+        tracing::warn!("控制台登录失败（来自 {at}，第 {fails} 次）");
         return say(StatusCode::UNAUTHORIZED, "用户名或口令不对");
     };
-    let (token, s) = web.sessions.open(&user, role, now, web.auth.session_hours);
+    web.sessions.passed(&from, role);
+    let hash = if role == Role::Admin { &web.auth.password_hash } else { &web.auth.viewer_hash };
+    let (token, s) = web.sessions.open(&user, role, hash, now, web.auth.session_hours);
+    let device = (role == Role::Admin && !from.known).then(|| web.sessions.remember(now));
     web.save_sessions();
-    tracing::info!("控制台登录：{user}{}", if role == Role::Viewer { "（只读）" } else { "" });
-    let secure = headers.get("x-forwarded-proto").is_some_and(|p| p == "https");
-    let set = format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}", web.auth.session_hours * 3600, if secure { "; Secure" } else { "" });
+    tracing::info!("控制台登录：{user}{}（来自 {at}）", if role == Role::Viewer { "（只读）" } else { "" });
+    if device.is_some() {
+        web.eng().notes.tell_every(&format!("web:login:{}", s.id), 0, format!("🔐 控制台有一台新设备登录（{user}，来自 {at}）。不是你的话：马上换口令，并在控制台点“全部退出”"));
+    }
+    let secure = if headers.get("x-forwarded-proto").is_some_and(|p| p == "https") { "; Secure" } else { "" };
     let mut res = Json(me_json(&s)).into_response();
-    if let Ok(v) = HeaderValue::from_str(&set) {
-        res.headers_mut().insert(header::SET_COOKIE, v);
+    let mut set = |text: String| HeaderValue::from_str(&text).map(|v| res.headers_mut().append(header::SET_COOKIE, v));
+    let _ = set(format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}", web.auth.session_hours * 3600));
+    if let Some(d) = device {
+        let _ = set(format!("{DEVICE}={d}; Path=/api/login; HttpOnly; SameSite=Strict; Max-Age={}{secure}", 180 * 86_400));
     }
     res
 }
@@ -213,11 +242,15 @@ fn me_json(s: &Session) -> Value {
     json!({"user": s.user, "admin": s.role == Role::Admin, "csrf": s.csrf, "until": s.until, "version": view::VERSION})
 }
 
-async fn logout(State(web): State<Shared>, headers: HeaderMap, Json(v): Json<Value>) -> Response {
+async fn logout(State(web): State<Shared>, Extension(s): Extension<Session>, Json(v): Json<Value>) -> Response {
     if v.get("all").and_then(Value::as_bool) == Some(true) {
+        if s.role != Role::Admin {
+            return say(StatusCode::FORBIDDEN, "只读账号不能让别人退出");
+        }
         web.sessions.close_all();
-    } else if let Some(t) = cookie(&headers) {
-        web.sessions.close(&t);
+        tracing::info!("控制台：{} 让全部设备退出登录", s.user);
+    } else {
+        web.sessions.close(&s.id);
     }
     web.save_sessions();
     let mut res = Json(json!({"ok": true})).into_response();
@@ -232,10 +265,10 @@ fn param<'a>(q: &'a Params, k: &str) -> &'a str {
     q.get(k).map_or("", String::as_str)
 }
 
-async fn events(State(web): State<Shared>) -> impl IntoResponse {
+async fn events(State(web): State<Shared>, Extension(s): Extension<Session>) -> impl IntoResponse {
     let mut rx = web.push.subscribe();
     let first: Arc<str> = view::overview(web.eng(), &web.probe.read()).to_string().into();
-    let stream = futures_util::stream::unfold((Some(first), rx.clone()), move |(first, mut r)| async move {
+    let stream = futures_util::stream::unfold((Some(first), rx.clone(), web, s.id), move |(first, mut r, web, id)| async move {
         let text = match first {
             Some(t) => t,
             None => {
@@ -243,7 +276,11 @@ async fn events(State(web): State<Shared>) -> impl IntoResponse {
                 r.borrow_and_update().clone()
             }
         };
-        Some((Ok::<_, Infallible>(Event::default().data(&*text)), (None, r)))
+        // 开着的推送也要认登录：退出、过期之后马上断开
+        if !web.sessions.alive(&id, web.eng().now()) {
+            return None;
+        }
+        Some((Ok::<_, Infallible>(Event::default().data(&*text)), (None, r, web, id)))
     });
     rx.mark_unchanged();
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
@@ -303,6 +340,9 @@ async fn apply(State(web): State<Shared>, Extension(s): Extension<Session>, Json
         Ok(c) => c,
         Err(e) => return say(StatusCode::BAD_REQUEST, e),
     };
+    if v.get("confirm").and_then(Value::as_bool) != Some(true) {
+        return say(StatusCode::CONFLICT, "改设置要先看清影响再确认");
+    }
     match web.control.apply(&list, &format!("控制台 {}", s.user)).await {
         Ok(p) => Json(p).into_response(),
         Err(e) => say(StatusCode::BAD_REQUEST, e),
@@ -332,7 +372,11 @@ async fn act(State(web): State<Shared>, Extension(s): Extension<Session>, axum::
             Ok(c.cancel(&who, pick).await)
         }
         "redeem" => c.redeem(&who).await.map(|r| if r.lines.is_empty() { format!("没有可领取的。{}", r.note) } else { r.lines.join("\n") }),
-        "foreign" => c.settle_foreign(&who, text("how") == "remove").await,
+        "foreign" => match text("how").as_str() {
+            "remove" => c.settle_foreign(&who, true).await,
+            "ignore" => c.settle_foreign(&who, false).await,
+            _ => return say(StatusCode::BAD_REQUEST, "要写明怎么处理：remove 撤掉、ignore 不管"),
+        },
         "backup" => {
             let dir = web.eng().live().config.backup_dir.clone();
             crate::app::backup_now(web.eng(), &dir, "manual").await.map(|p| format!("已备份到 {}", p.display()))
@@ -348,7 +392,7 @@ async fn act(State(web): State<Shared>, Extension(s): Extension<Session>, axum::
 /// 给监控脚本的健康检查：不用登录，只回一个词。
 async fn healthz(State(web): State<Shared>) -> Response {
     let e = web.eng();
-    let bad = e.store.is_failing() || e.stopping();
+    let bad = e.store.is_failing() || e.stopping() || !e.closed.is_empty();
     (if bad { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }, if bad { "bad" } else { "ok" }).into_response()
 }
 
@@ -411,7 +455,7 @@ pub async fn serve(web: Shared, bind: SocketAddr) -> Result<SocketAddr, String> 
     let on = tokio::runtime::Handle::current();
     let pump = web.clone();
     eng.supervise(&on, "控制台推送", move |_| pump.clone().pump());
-    let app = router(web);
+    let app = router(web).into_make_service_with_connect_info::<SocketAddr>();
     let (me, last) = (eng.clone(), eng.clone());
     eng.spawn(&on, "控制台", async move {
         let done = axum::serve(listener, app).with_graceful_shutdown(async move { me.stopped().await }).into_future();

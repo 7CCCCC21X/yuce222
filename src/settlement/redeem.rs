@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::config::LiveMode;
 use crate::engine::Engine;
 use crate::market::listing::{resolution, settled, Listing, Protocol, Resolution};
 use crate::network::api::ErrKind;
@@ -194,8 +195,7 @@ pub async fn run(eng: Arc<Engine>) {
     while !eng.stopping() {
         let now = eng.now();
         let due = eng.redeem.inner.lock().due;
-        let live = eng.live();
-        if now >= due && live.config.auto_redeem && !live.config.dry_run {
+        if now >= due && may_claim(&eng) {
             eng.redeem.inner.lock().due = now + EVERY_MS;
             if let Err(e) = round(&eng, false).await {
                 eng.note_error(format!("自动领取：{e}"));
@@ -206,12 +206,22 @@ pub async fn run(eng: Arc<Engine>) {
     }
 }
 
+/// 能不能自动发链上交易：真实交易整个关着、硬开关关着、紧急停止时都不发。（暂停挂单时照常领，那是已经赢的钱。）
+fn may_claim(eng: &Engine) -> bool {
+    let c = &eng.live().config;
+    let emergency = eng.lock().gate.paused.as_ref().is_some_and(|p| p.emergency);
+    c.auto_redeem && !c.dry_run && c.live_mode != LiveMode::Off && c.live_allowed && !emergency
+}
+
 /// 领一轮。`manual`：人工触发，失败等待中的也试一次。
 pub async fn round(eng: &Arc<Engine>, manual: bool) -> Result<Summary, String> {
     let _one = eng.redeem.one.lock().await;
     let live = eng.live();
     if live.config.dry_run {
         return Err("模拟运行：不领取".into());
+    }
+    if !eng.closed.is_empty() {
+        return Err("账户没有打开：不领取".into());
     }
     if !live.config.safe.is_empty() {
         return Err("安全模式：不发链上交易".into());

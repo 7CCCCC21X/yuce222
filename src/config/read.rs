@@ -60,14 +60,23 @@ pub fn lower(env: &Env, name: &str, default: &str) -> String {
     get(env, name, default).to_lowercase()
 }
 
-/// 默认关的开关：on / 1 / true / yes 才算开。
+const ON: [&str; 7] = ["on", "1", "true", "yes", "开", "打开", "是"];
+const OFF: [&str; 7] = ["off", "0", "false", "no", "关", "关闭", "否"];
+
+/// 默认关的开关：写明了开才算开。
 pub fn is_on(env: &Env, name: &str) -> bool {
-    matches!(lower(env, name, "off").as_str(), "on" | "1" | "true" | "yes")
+    ON.contains(&lower(env, name, "off").as_str())
 }
 
-/// 默认开的开关：off / 0 / false / no 才算关。
+/// 默认开的开关：写明了关才算关。
 pub fn not_off(env: &Env, name: &str) -> bool {
-    !matches!(lower(env, name, "on").as_str(), "off" | "0" | "false" | "no")
+    !OFF.contains(&lower(env, name, "on").as_str())
+}
+
+/// 开关的值看得懂（没写、留空也算）。
+pub fn plain_switch(env: &Env, name: &str) -> bool {
+    let v = lower(env, name, "");
+    v.is_empty() || ON.contains(&v.as_str()) || OFF.contains(&v.as_str())
 }
 
 #[cfg(test)]
@@ -95,6 +104,8 @@ mod tests {
     fn switches() {
         let e = env(&[("A", "YES"), ("B", "关"), ("C", "Off")]);
         assert!(is_on(&e, "A") && !is_on(&e, "B") && !is_on(&e, "Z"));
-        assert!(not_off(&e, "B") && !not_off(&e, "C") && not_off(&e, "Z"));
+        assert!(!not_off(&e, "B") && !not_off(&e, "C") && not_off(&e, "Z"));
+        let e = env(&[("A", "关掉"), ("B", ""), ("C", "是")]);
+        assert!(!plain_switch(&e, "A") && plain_switch(&e, "B") && plain_switch(&e, "C") && is_on(&e, "C"));
     }
 }

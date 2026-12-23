@@ -18,8 +18,8 @@ const SAME_MS: i64 = 600_000;
 const KEEP: usize = 300;
 
 /// 这些事不受“通知开关”影响：止损、停摆、对不上账。
-const MUST: [&str; 10] =
-    ["kill", "preopen:loss", "preopen:card", "stall", "preopen:reconcile", "predict:protocol", "redeem", "handover", "db", "safe"];
+const MUST: [&str; 13] =
+    ["key", "cancel", "web", "kill", "preopen:loss", "preopen:card", "stall", "preopen:reconcile", "predict:protocol", "redeem", "handover", "db", "safe"];
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Note {

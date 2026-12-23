@@ -6,8 +6,10 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -112,6 +114,55 @@ pub struct State {
     pub no_series: bool,
     /// 撤不掉的订单号：请求里带着它就整批被拒。
     pub poison: Vec<String>,
+    /// 整批里有它就回 404（有的接口碰到不认识的编号就这样）。
+    pub stranger_ids: Vec<String>,
+    /// 停用了的接口 Key：登录和登录后的请求都拒绝。
+    pub dead_keys: Vec<String>,
+    /// 登录凭证的有效期（毫秒）；0 = 一天。
+    pub token_ms: i64,
+    /// 这个时刻之前发的凭证作废了。
+    pub revoked_before: i64,
+}
+
+/// 可以悄悄断掉的连接：断了之后写进去的石沉大海，也再读不到任何东西，但不报错。
+struct Mutable {
+    io: tokio::net::TcpStream,
+    mute: Arc<AtomicBool>,
+}
+
+impl tokio::io::AsyncRead for Mutable {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.io).poll_read(cx, buf);
+        let got = buf.filled().len() - before;
+        if self.mute.load(Ordering::Relaxed) && got > 0 {
+            // 读到的扔掉，继续等
+            buf.set_filled(before);
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        r
+    }
+}
+impl tokio::io::AsyncWrite for Mutable {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        if self.mute.load(Ordering::Relaxed) {
+            return Poll::Ready(Ok(buf.len()));
+        }
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// 一条进来的连接：悄悄断掉的开关、处理过哪几类请求。
+pub struct Wire {
+    pub mute: Arc<AtomicBool>,
+    pub kinds: Mutex<std::collections::BTreeSet<&'static str>>,
 }
 
 pub struct Sim {
@@ -134,6 +185,7 @@ pub struct Sim {
     kick: tokio::sync::Notify,
     /// 链节点每次应答前等多久（现实毫秒）。
     pub chain_slow_ms: AtomicU64,
+    pub wires: Mutex<Vec<Arc<Wire>>>,
 }
 
 fn kind_of(method: &str, path: &str) -> &'static str {
@@ -185,6 +237,7 @@ impl Sim {
             down: false.into(),
             kick: Default::default(),
             chain_slow_ms: 0.into(),
+            wires: Mutex::default(),
         });
         let s = sim.clone();
         tokio::spawn(async move {
@@ -195,12 +248,18 @@ impl Sim {
                 }
                 let _ = io.set_nodelay(true);
                 let s = s.clone();
+                let wire = Arc::new(Wire { mute: Arc::default(), kinds: Mutex::default() });
+                s.wires.lock().push(wire.clone());
+                let io = Mutable { io, mute: wire.mute.clone() };
                 tokio::spawn(async move {
                     let cut = Arc::new(tokio::sync::Notify::new());
                     let (c, all) = (cut.clone(), s.clone());
                     let service = hyper::service::service_fn(move |r: Request<Incoming>| {
-                        let (s, c) = (s.clone(), c.clone());
-                        async move { s.serve(r, c).await }
+                        let (s, c, w) = (s.clone(), c.clone(), wire.clone());
+                        async move {
+                            w.kinds.lock().insert(kind_of(r.method().as_str(), r.uri().path()));
+                            s.serve(r, c).await
+                        }
                     });
                     let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                         .max_concurrent_streams(2000)
@@ -252,6 +311,11 @@ impl Sim {
         if down {
             self.kick.notify_waiters();
         }
+    }
+    /// 撤单专用的连接（只发过撤单、按哈希查单的），新的在后。
+    pub fn cancel_wires(&self) -> Vec<Arc<Wire>> {
+        let only = |k: &std::collections::BTreeSet<&str>| k.contains("remove") && k.iter().all(|x| matches!(*x, "remove" | "remove-hash" | "order"));
+        self.wires.lock().iter().filter(|w| only(&w.kinds.lock()) && !w.mute.load(Ordering::Relaxed)).cloned().collect()
     }
     pub fn clear_faults(&self) {
         self.st.lock().faults.clear();
@@ -383,7 +447,9 @@ impl Sim {
         let method = r.method().as_str().to_string();
         let path = r.uri().path_and_query().map(|p| p.to_string()).unwrap_or_default();
         let kind = kind_of(&method, &path);
-        let signed = r.headers().get("authorization").is_some();
+        let word = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let (key, bearer) = (word("x-api-key"), word("authorization"));
+        let signed = !bearer.is_empty();
         let body = r.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
         let at_us = self.clock.now_us();
         let busy = self.now_serving.fetch_add(1, Ordering::Relaxed) + 1;
@@ -402,7 +468,14 @@ impl Sim {
             (fault, admit)
         };
         let mut lost = false;
+        let refused = {
+            let st = self.st.lock();
+            let dead = st.dead_keys.contains(&key) && (signed || kind == "auth");
+            let made = bearer.rsplit('.').next().and_then(|t| t.parse::<i64>().ok()).unwrap_or(i64::MAX);
+            dead || signed && made < st.revoked_before
+        };
         let reply = match fault {
+            _ if refused => Reply(401, json!({"success": false, "code": 401, "error": "unauthorized", "message": "unauthorized"})),
             Some(Fault::Status(code, error)) => Reply(code, json!({"success": false, "code": code, "error": error, "message": error})),
             Some(Fault::Silent) => {
                 self.now_serving.fetch_sub(1, Ordering::Relaxed);
@@ -477,9 +550,10 @@ impl Sim {
             "auth" if path.ends_with("message") => ok(json!({"message": "登录模拟交易所"})),
             "auth" => {
                 use base64::Engine as _;
-                let exp = self.clock.now_ms() / 1000 + 86_400;
+                let now = self.clock.now_ms();
+                let exp = (now + if st.token_ms > 0 { st.token_ms } else { 86_400_000 }) / 1000;
                 let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{{\"exp\":{exp}}}"));
-                ok(json!({"token": format!("sim.{body}.sig")}))
+                ok(json!({"token": format!("sim.{body}.{now}")}))
             }
             "category" => match self.market(&mut st, &last) {
                 Some(m) => ok(Sim::category_json(&m)),
@@ -574,6 +648,9 @@ impl Sim {
                 }
                 if list.iter().any(|id| st.poison.contains(id)) {
                     return no(400, "remove_orders_failed");
+                }
+                if list.iter().any(|id| st.stranger_ids.contains(id)) {
+                    return no(404, "order_not_found");
                 }
                 let by_hash = kind == "remove-hash";
                 if by_hash && list.iter().any(|h| !st.orders.contains_key(&h.to_lowercase())) {

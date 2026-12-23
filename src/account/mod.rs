@@ -11,7 +11,7 @@ use crate::engine::Engine;
 use crate::metrics::Stage;
 use crate::network::api::{ApiError, ErrKind, OrderRow};
 use crate::network::pacer::Group;
-use crate::order::pair::{FillNews, LegState};
+use crate::order::pair::{FillNews, LegState, Phase};
 use crate::risk::{Snap, Stranger};
 use crate::signing::contracts::Venue;
 use crate::signing::order::salt;
@@ -132,7 +132,7 @@ async fn snapshot(eng: &Arc<Engine>) -> Result<(), String> {
     let began = Instant::now();
     eng.lock().gate.snap.started = started;
     let result = async {
-        let v2 = live.config.preopen.predict_protocol || eng.lock().book.working().any(|(_, p)| p.v2);
+        let v2 = live.config.preopen.predict_protocol || !eng.pick_working(|_, _, p| p.v2.then_some(())).is_empty();
         let (mut rows, mut pages) = eng.api.open_orders(false).await.map_err(|e| e.to_string())?;
         if v2 {
             let (more, n) = eng.api.open_orders(true).await.map_err(|e| format!("新协议挂单：{e}"))?;
@@ -164,10 +164,11 @@ async fn snapshot(eng: &Arc<Engine>) -> Result<(), String> {
     let reserved: Usd = rows.iter().filter(|r| r.bid).map(|r| Usd((r.stake as i128) - portion(r.stake, r.filled, r.amount))).sum();
     let pace = eng.api.main().budget.orders_pace();
     let page_ms = if pace > 220.0 { (PAGE_MS * 220.0 / pace).max(PAGE_MIN_MS) } else { PAGE_MS };
-    {
+    // 换下来的旧名单等放开锁再释放
+    let _old = {
         let mut st = eng.lock();
         let done = st.gate.snap.done + 1;
-        st.gate.snap = Snap {
+        let snap = Snap {
             at: started,
             failed: String::new(),
             started,
@@ -181,14 +182,15 @@ async fn snapshot(eng: &Arc<Engine>) -> Result<(), String> {
             orders: rows.len(),
             strangers,
         };
-        st.gate.listed = listed;
+        let old = (std::mem::replace(&mut st.gate.snap, snap), std::mem::replace(&mut st.gate.listed, listed));
         while st.gate.spent.front().is_some_and(|(at, _)| *at <= balance_at) {
             st.gate.spent.pop_front();
         }
         if done == 1 {
             tracing::info!("第一次账户快照：挂单 {} 张（{pages} 页，{:.1} 秒），余额 {balance}", rows.len(), read_ms as f64 / 1000.0);
         }
-    }
+        old
+    };
     eng.pulse.snapshot.store(eng.now(), std::sync::atomic::Ordering::Relaxed);
     eng.bells.place.notify_one();
     sweep_orphans(eng).await;
@@ -268,11 +270,13 @@ pub fn preopen_made(eng: &Engine, r: &OrderRow) -> bool {
 /// 账户上不在本程序账本里的单。
 fn strangers(eng: &Engine, rows: &[OrderRow]) -> Vec<Stranger> {
     let now = eng.now();
-    let (unknown, before): (Vec<&OrderRow>, HashMap<String, i64>) = {
+    let mut unknown: Vec<&OrderRow> = vec![];
+    for part in rows.chunks(500) {
         let st = eng.lock();
-        let unknown = rows.iter().filter(|r| st.book.by_hash(&r.hash).is_none() && st.book.by_order_id(&r.id).is_none()).collect();
-        (unknown, st.gate.snap.strangers.iter().map(|s| (s.id.clone(), s.since)).collect())
-    };
+        unknown.extend(part.iter().filter(|r| st.book.by_hash(&r.hash).is_none() && st.book.by_order_id(&r.id).is_none()));
+    }
+    // 认过的不再认一遍：每认一张要试一百多个盐
+    let before: HashMap<String, (i64, bool)> = eng.lock().gate.snap.strangers.iter().map(|s| (s.id.clone(), (s.since, s.ours))).collect();
     unknown
         .into_iter()
         .map(|r| Stranger {
@@ -282,8 +286,8 @@ fn strangers(eng: &Engine, rows: &[OrderRow]) -> Vec<Stranger> {
             bid: r.bid,
             stake: Usd(r.stake.min(i128::MAX as u128) as i128),
             v2: r.v2,
-            since: before.get(&r.id).copied().unwrap_or(now),
-            ours: preopen_made(eng, r),
+            since: before.get(&r.id).map_or(now, |b| b.0),
+            ours: before.get(&r.id).map_or_else(|| preopen_made(eng, r), |b| b.1),
         })
         .collect()
 }
@@ -431,33 +435,37 @@ const LOOK_FIRST_MS: i64 = 10_000;
 /// 该单独读记录的挂单。
 pub fn uncovered(eng: &Engine) -> Vec<u64> {
     let now = eng.now();
-    let mut st = eng.lock();
-    let snap = &st.gate.snap;
-    if snap.at == 0 {
+    let (at, stale) = {
+        let st = eng.lock();
+        (st.gate.snap.at, st.gate.snap.stale_ms())
+    };
+    if at == 0 {
         return vec![]; // 第一份快照会一次覆盖全部
     }
-    let covered = now - snap.at <= snap.stale_ms();
-    let (mut read, mut seen) = (vec![], vec![]);
-    for (id, p) in st.book.active() {
-        if now - p.checked_ms < LOOK_MS || now - p.created_ms < LOOK_FIRST_MS || st.placing.contains(&id) {
-            continue;
+    let covered = now - at <= stale;
+    let read = eng.pick_working(|st, id, p| {
+        if p.phase != Phase::Active || now - p.checked_ms < LOOK_MS || now - p.created_ms < LOOK_FIRST_MS || st.placing.contains(&id) {
+            return None;
         }
         let needs = p.legs().any(|(_, l)| match l.state {
             LegState::Open => !(covered && st.gate.listed.contains(&l.id)),
             LegState::Removed => now >= p.final_read_ms(l, now),
             _ => false,
         });
-        if needs { &mut read } else { &mut seen }.push(id);
-    }
-    for id in seen.iter().chain(&read) {
-        st.book.touch(*id, |p| p.checked_ms = now);
+        needs.then_some(id)
+    });
+    if !read.is_empty() {
+        let mut st = eng.lock();
+        for id in &read {
+            st.book.touch(*id, |p| p.checked_ms = now);
+        }
     }
     read
 }
 
 /// 限流或登录问题引起的失败，不必每张单都再试。
 pub fn hopeless(e: &ApiError) -> bool {
-    matches!(e.kind, ErrKind::Cooling | ErrKind::Limited | ErrKind::Access)
+    matches!(e.kind, ErrKind::Cooling | ErrKind::Limited | ErrKind::Access | ErrKind::NoLogin)
 }
 
 /// 现在能不能读订单。

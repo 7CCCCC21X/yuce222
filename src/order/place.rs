@@ -15,12 +15,12 @@ use crate::cancel;
 use crate::engine::{Engine, Live, Seen, State};
 use crate::market::listing::{Listing, Protocol};
 use crate::market::rules::{candidate_problem, Window, PROTOCOL_WORDS};
-use crate::metrics::Stage;
+use crate::metrics::{Count, Stage};
 use crate::network::api::{ApiError, ErrKind, Placed};
 use crate::network::conn::Trip;
 use crate::network::pacer::{Class, Group};
 use crate::order::book::Rid;
-use crate::order::pair::{level_key, Leg, LegState, Pair, Phase, Side};
+use crate::order::pair::{Leg, LegState, Pair, Phase, Side};
 use crate::order::refusal::DUPLICATE_WORDS;
 use crate::signing::contracts::Venue;
 use crate::signing::order::{amounts, salt, Hashed, OrderDraft};
@@ -143,10 +143,6 @@ impl Queue {
         q.why.clear();
     }
 
-    fn park(&self, c: Candidate, until: i64) {
-        self.0.lock().parked.insert((until, c.key.clone()), c);
-    }
-
     /// 取下一个可以开始的；没有时返回最近一个停放到点的时刻。
     fn next(&self, now: i64, limit: usize) -> Result<Candidate, Option<i64>> {
         let mut q = self.0.lock();
@@ -164,6 +160,53 @@ impl Queue {
             }
             None => Err(q.parked.first_key_value().map(|(k, _)| k.0)),
         }
+    }
+}
+
+/// 占着的一个下单位置。怎么结束都要还，中途崩溃也一样。
+struct Slot {
+    eng: Arc<Engine>,
+    key: String,
+    fresh_lane: bool,
+    /// 过一会儿再试的：（候选, 时刻）。
+    again: Option<(Candidate, i64)>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let epoch = self.eng.live().epoch;
+        let mut q = self.eng.queue.0.lock();
+        *(if self.fresh_lane { &mut q.fresh_running } else { &mut q.running }) -= 1;
+        match self.again.take().filter(|(c, _)| c.epoch == epoch) {
+            Some((c, until)) => drop(q.parked.insert((until, c.key.clone()), c)),
+            None => {
+                q.keys.remove(&self.key);
+                q.room.remove(&self.key);
+                q.why.remove(&self.key);
+            }
+        }
+        drop(q);
+        self.eng.bells.place.notify_one();
+    }
+}
+
+/// 正在发送的一条记录。正常收尾时由 [`finish`] 放开；中途崩溃时当作结果未知，交给撤单循环去撤和核对。
+struct Sending(Arc<Engine>, Rid);
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        let mut st = self.0.lock();
+        if !st.placing.remove(&self.1) {
+            return;
+        }
+        st.book.edit(self.1, |p| {
+            p.phase = Phase::Closing;
+            p.reason = "下单中途出错，按哈希核对".into();
+            p.retry_ms = 0;
+            p.legs_mut().filter(|(_, l)| l.state == LegState::Placing).for_each(|(_, l)| l.state = LegState::Unknown);
+        });
+        drop(st);
+        self.0.bells.cancel.notify_one();
     }
 }
 
@@ -214,29 +257,17 @@ impl Engine {
     fn start(self: &Arc<Self>, c: Candidate, fresh_lane: bool) {
         let me = self.clone();
         self.spawn(&self.core, "下单", async move {
-            let key = c.key.clone();
+            let mut slot = Slot { eng: me.clone(), key: c.key.clone(), fresh_lane, again: None };
             let again = match attempt(&me, &c).await {
                 Ok(Done::Finished) => None,
                 Ok(Done::Again(ms)) => Some(ms),
                 Err(why) => {
-                    me.queue.0.lock().why.insert(key.clone(), format!("上次没成（{}），马上再试", crate::util::text::brief(&why, 60)));
+                    me.queue.0.lock().why.insert(c.key.clone(), format!("上次没成（{}），马上再试", crate::util::text::brief(&why, 60)));
                     me.note_error(format!("挂单 {} 第 {} 档：{why}", c.listing.slug, c.level + 1));
                     Some(ERROR_RETRY_MS)
                 }
             };
-            {
-                let mut q = me.queue.0.lock();
-                *(if fresh_lane { &mut q.fresh_running } else { &mut q.running }) -= 1;
-                if again.is_none() || me.live().epoch != c.epoch {
-                    q.keys.remove(&key);
-                    q.room.remove(&key);
-                    q.why.remove(&key);
-                }
-            }
-            if let Some(ms) = again.filter(|_| me.live().epoch == c.epoch) {
-                me.queue.park(c, me.now() + ms);
-            }
-            me.bells.place.notify_one();
+            slot.again = again.map(|ms| (c, me.now() + ms));
         });
     }
 
@@ -497,6 +528,10 @@ async fn attempt(eng: &Arc<Engine>, c: &Candidate) -> Result<Done, String> {
         Ok(None) => return Ok(Done::Again(1)),
         Err(stop) => return Ok(eng.put_off(c, stop)),
     };
+    let _sending = Sending(eng.clone(), id);
+    if eng.bells.trip_up.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        panic!("测试：下单中途崩溃");
+    }
     risk += t.elapsed();
     eng.metrics.record(Stage::Risk, risk);
 
@@ -530,7 +565,7 @@ async fn send_both(eng: &Arc<Engine>, c: &Candidate, id: Rid, v2: bool, bodies: 
     let gate = || {
         let live = eng.live();
         let st = eng.lock();
-        let p = st.book.get(id)?.clone();
+        let Some(p) = st.book.get(id).cloned() else { return Some("记录已经不在账本里，不发送".into()) };
         eng.judge(&st, &live, |j| j.before_send(&p, c.epoch))
     };
     let one = |side: Side, body: Bytes| {
@@ -553,8 +588,16 @@ async fn send_both(eng: &Arc<Engine>, c: &Candidate, id: Rid, v2: bool, bodies: 
 /// 一边的应答记进账本。
 fn note_answer(eng: &Arc<Engine>, id: Rid, side: Side, result: Result<(Placed, Trip), ApiError>) {
     let now = eng.now();
-    let mut st = eng.lock();
-    st.book.edit(id, |p| settle_answer(p, side, result, now));
+    let unknown = {
+        let mut st = eng.lock();
+        st.book.edit(id, |p| {
+            settle_answer(p, side, result, now);
+            p.leg(side).is_some_and(|l| l.state == LegState::Unknown)
+        })
+    };
+    if unknown == Some(true) {
+        eng.metrics.add(Count::PlaceUnknown, 1);
+    }
 }
 
 fn settle_answer(p: &mut Pair, side: Side, result: Result<(Placed, Trip), ApiError>, now: i64) {
@@ -575,7 +618,8 @@ fn settle_answer(p: &mut Pair, side: Side, result: Result<(Placed, Trip), ApiErr
         Err(e) => {
             let low = e.text.to_lowercase();
             (leg.state, leg.limited) = match e.kind {
-                ErrKind::NotSent | ErrKind::DryRun | ErrKind::Held => (LegState::NotSent, false),
+                ErrKind::NotSent | ErrKind::NoLogin | ErrKind::DryRun | ErrKind::Held => (LegState::NotSent, false),
+                ErrKind::Access if e.status == 401 => (LegState::NotSent, false), // 凭证不认：这张单根本没进去
                 ErrKind::Cooling => (LegState::NotSent, true),
                 ErrKind::Limited => (LegState::Rejected, true),
                 ErrKind::Refused | ErrKind::Access | ErrKind::Missing
@@ -665,11 +709,6 @@ async fn finish(eng: &Arc<Engine>, c: &Candidate, id: Rid, handed: Instant) {
     eng.bells.cancel.notify_one();
 }
 
-/// 候选对应的键（测试和自检用）。
-pub fn key_of(slug: &str, level: u32) -> String {
-    level_key(slug, level)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,6 +737,8 @@ mod tests {
             (err(Refused, 400, "order already exists"), LegState::Unknown, false, false),
             (err(Refused, 400, "post only would cross"), LegState::Rejected, false, true),
             (err(Access, 403, "HTTP 403"), LegState::Rejected, false, true),
+            (err(Access, 401, "HTTP 401"), LegState::NotSent, false, false),
+            (err(NoLogin, 0, "登录没成"), LegState::NotSent, false, false),
             (err(Limited, 429, "HTTP 429"), LegState::Rejected, true, false),
             (err(Cooling, 0, "限流冷却中"), LegState::NotSent, true, false),
             (err(NotSent, 0, "连不上"), LegState::NotSent, false, false),

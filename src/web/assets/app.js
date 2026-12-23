@@ -367,6 +367,12 @@ function stopLines(o) {
   }));
 }
 
+// 退出成功才换到登录页：没退掉要说出来
+async function leave(all) {
+  try { await api("/api/logout", { all }); } catch (e) { toast("没有退出：" + e.message, "bad"); return; }
+  S.me = null; S.stream?.close(); login();
+}
+
 const ORDER = [["看", "监控"], ["设", "设置"], ["控", "风控和系统"]];
 
 async function foreign(btn, how, k) {
@@ -443,7 +449,7 @@ async function commit(btn) {
       h("div", { className: "note" }, `会撤掉重挂 ${w[0]} 档、${w[1]} 张；原样留着 ${p.impact.same[0] + k[0]} 档、${p.impact.same[1] + k[1]} 张`, cards.length > 0 && h("div", { className: "small" }, "涉及 " + cards.map(([a, b]) => `${name(a)} ${b} 档`).join("、"))),
       p.warnings.map(x => h("div", { className: "note warn" }, x)), h("p", { className: "small dim" }, "保存后马上生效，不用重启。")), "保存", w[1] > 0);
     if (!sure) return;
-    await api("/api/settings/apply", { changes: S.drafts });
+    await api("/api/settings/apply", { changes: S.drafts, confirm: true });
     S.drafts = {};
     toast("已保存并生效", "good");
     refresh(true);
@@ -456,7 +462,9 @@ const go = q => { const list = Object.entries(q).filter(([, v]) => v !== "" && v
 
 function shell() {
   const side = h("nav", { className: "side", "aria-label": "页面" }, h("div", { className: "brand" }, h("img", { src: "/icon.svg", alt: "" }), "预挂机器人"), ORDER.map(([g, t]) => [h("h3", {}, t), Object.entries(PAGES).filter(([, p]) => p.group === g).map(([k, p]) => h("a", { href: "#" + k, "data-page": k }, p.title, h("span", { className: "badge", hidden: true })))]),
-    h("h3", {}, S.me.user + (S.me.admin ? "" : "（只读）")), h("a", { href: "#", onclick: async e => { e.preventDefault(); await api("/api/logout", {}).catch(() => {}); S.me = null; S.stream?.close(); login(); } }, "退出登录"));
+    h("h3", {}, S.me.user + (S.me.admin ? "" : "（只读）")), 
+    h("a", { href: "#", onclick: e => { e.preventDefault(); leave(false); } }, "退出登录"),
+    S.me.admin && h("a", { href: "#", onclick: async e => { e.preventDefault(); if (await dialog("让全部设备退出登录？", h("p", { className: "muted" }, "所有电脑和手机都要重新输口令，包括这一台。怀疑登录被别人拿到时用它，并尽快换口令。"), "全部退出", true)) leave(true); } }, "全部退出"));
   side.addEventListener("click", e => { if (e.target.closest("a")) side.classList.remove("open"); });
   document.addEventListener("click", e => { if (!e.target.closest(".side,.menu")) side.classList.remove("open"); });
   $("#app").replaceChildren(h("div", { className: "shell" }, side, h("div", {}, h("header", { className: "top" }), h("main", { className: "main" }))));

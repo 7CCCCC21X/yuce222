@@ -29,6 +29,7 @@ pub const FILE_ONLY: &[(&str, &str, &str)] = &[
     ("WEB_VIEWER_PASSWORD_HASH", "", "只读口令的哈希：能看不能改"),
     ("WEB_SESSION_HOURS", "168", "登录一次管多少小时"),
     ("WEB_ALLOWED_HOSTS", "", "从别的域名访问控制台时写上域名，逗号分隔"),
+    ("WEB_ALLOW_PLAIN", "off", "允许控制台不加密地监听本机以外的地址；只在可信的内网里用"),
     ("DATA_DIR", "./data", "账本放哪个目录"),
     ("PREOPEN_DB", "DATA_DIR/preopen.sqlite3", "真实账本的文件"),
     ("PREOPEN_DRY_DB", "DATA_DIR/preopen.dry.sqlite3", "模拟运行的账本，永远和真实账本分开"),
@@ -116,6 +117,15 @@ pub fn unknown(env: &Env) -> Vec<String> {
         .collect()
 }
 
+/// 值写得看不懂的开关：按默认处理，但要说出来。
+pub fn odd_switches(env: &Env) -> Vec<String> {
+    const SWITCHES: [&str; 11] = [
+        "WEB_ALLOW_PLAIN", "DRY_RUN", "LIVE_TRADING_ALLOWED", "LIVE_AUTO_REDEEM", "LIVE_REDEEM_ALL", "LIVE_NOTIFY", "LIVE_ORPHAN_CANCEL", "PREOPEN_RECONCILE",
+        "PREOPEN_SERIES_SCAN", "PREOPEN_KEEP_PLACED", "PREOPEN_PREDICT_PROTOCOL",
+    ];
+    SWITCHES.iter().filter(|n| !super::read::plain_switch(env, n)).map(|n| format!("{n}={}", crate::util::text::brief(env[*n].trim(), 24))).collect()
+}
+
 /// 参数说明的正文（Markdown），由程序自己生成，保证和代码一致。
 pub fn document() -> String {
     let mut out = String::from(
@@ -127,7 +137,7 @@ pub fn document() -> String {
          - 有变量读不通时进安全模式：不下新单，已挂的照样撤，控制台和提醒照常。\n\n\
          ## 一、只能在文件里写的\n\n| 变量 | 默认 | 说明 |\n|---|---|---|\n",
     );
-    const NEW: [&str; 23] = [
+    const NEW: [&str; 24] = ["WEB_ALLOW_PLAIN",
         "DRY_RUN", "LIVE_CONFIRM", "PREDICT_API_BASE", "PREOPEN_SERIES_SCAN", "LIVE_REDEEM_ALL", "WEB_BIND", "WEB_USER", "WEB_PASSWORD_HASH",
         "WEB_VIEWER_PASSWORD_HASH", "WEB_SESSION_HOURS", "WEB_ALLOWED_HOSTS", "DATA_DIR", "PREOPEN_DRY_DB", "DB_SYNC", "BACKUP_DIR", "BACKUP_KEEP",
         "LOG_DIR", "LOG_KEEP_DAYS", "SECRETS_DIR", "CORE_THREADS", "CANCEL_CPU", "CANCEL_SPIN_US", "HOLIDAYS_US",
@@ -189,6 +199,8 @@ mod tests {
             .map(|k| (k.to_string(), "1".to_string()))
             .collect();
         assert_eq!(unknown(&env), ["LIVE_XYZZY_ABCDEF", "PREOPEN_MAX_DAILY_LOS_USD（是不是 PREOPEN_MAX_DAILY_LOSS_USD？）"]);
+        let env: Env = [("LIVE_NOTIFY", "off # 不要"), ("DRY_RUN", "true"), ("LIVE_AUTO_REDEEM", "关")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        assert_eq!(odd_switches(&env), ["LIVE_NOTIFY=off # 不要"]);
         assert_eq!((distance("abc", "abc"), distance("abc", "abd"), distance("ab", "abcd")), (0, 1, 2));
     }
 }

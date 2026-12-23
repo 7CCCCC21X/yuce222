@@ -39,6 +39,29 @@ struct Row {
     m: Marks,
 }
 
+/// 一条记录里确认挂着的：（张数, 本金）。
+pub fn open_part(p: &Pair) -> (usize, Usd) {
+    let open = p.legs().filter(|(_, l)| l.state == LegState::Open);
+    open.map(|(_, l)| p.price.cost(p.shares.saturating_sub(l.filled))).fold((0, Usd::ZERO), |a, usd| (a.0 + 1, a.1 + usd))
+}
+
+/// 一条记录在 [from, to) 里看到的成交。
+pub fn traded_part(p: &Pair, from: i64, to: i64) -> (Shares, Usd) {
+    let (mut shares, mut usd) = (Shares::ZERO, Usd::ZERO);
+    for (_, l) in p.legs() {
+        let mut before = Shares::ZERO;
+        for (at, total) in &l.fills_seen {
+            if (from..to).contains(at) {
+                let more = total.saturating_sub(before);
+                shares += more;
+                usd += p.price.cost(more);
+            }
+            before = *total;
+        }
+    }
+    (shares, usd)
+}
+
 #[derive(Default)]
 pub struct Book {
     rows: BTreeMap<Rid, Row>,
@@ -91,6 +114,16 @@ impl Book {
     /// 还没结清的记录。
     pub fn working(&self) -> impl Iterator<Item = (Rid, &Arc<Pair>)> {
         self.working.iter().filter_map(|id| self.get(*id).map(|p| (*id, p)))
+    }
+    /// 从编号 `from` 起还没结清的记录，按编号排。
+    pub fn working_from(&self, from: Rid) -> impl Iterator<Item = (Rid, &Arc<Pair>)> {
+        self.working.range(from..).filter_map(|id| self.get(*id).map(|p| (*id, p)))
+    }
+    pub fn filled_from(&self, from: Rid) -> impl Iterator<Item = (Rid, &Arc<Pair>)> {
+        self.filled.range(from..).filter_map(|id| self.get(*id).map(|p| (*id, p)))
+    }
+    pub fn from(&self, from: Rid) -> impl Iterator<Item = (Rid, &Arc<Pair>)> {
+        self.rows.range(from..).map(|(id, r)| (*id, &r.p))
     }
     /// 有过成交的记录。
     pub fn filled(&self) -> impl Iterator<Item = (Rid, &Arc<Pair>)> {
@@ -224,22 +257,24 @@ impl Book {
         Some(id)
     }
 
-    /// 改一条记录并更新索引（不落盘）；记录已不在时返回 None。
+    /// 改一条记录并更新索引（不落盘）；记录已不在时返回 None。`f` 万一崩溃，记录仍在原处、照样到点撤。
     pub fn touch<R>(&mut self, id: Rid, f: impl FnOnce(&mut Pair) -> R) -> Option<R> {
-        let mut row = self.rows.remove(&id)?;
-        let (old_slug, key) = (row.p.slug.clone(), row.p.key.clone());
+        let row = self.rows.get_mut(&id)?;
+        let slug = row.p.slug.clone();
         let r = f(Arc::make_mut(&mut row.p));
-        debug_assert_eq!(*old_slug, *row.p.slug, "改键要用 rename");
+        debug_assert_eq!(*slug, *row.p.slug, "改键要用 rename");
         let m = Book::marks(&row.p);
         if m != row.m {
             if m.cancel != row.m.cancel || m.cancel.is_some() && m.ids != row.m.ids {
                 self.cancel_rev.fetch_add(1, Ordering::Release);
             }
-            self.unindex(id, &old_slug, &key, &row.m);
-            self.index(id, &old_slug, &key, &m);
-            row.m = m;
+            let (key, old) = (row.p.key.clone(), std::mem::take(&mut row.m));
+            self.unindex(id, &slug, &key, &old);
+            self.index(id, &slug, &key, &m);
+            if let Some(row) = self.rows.get_mut(&id) {
+                row.m = m;
+            }
         }
-        self.rows.insert(id, row);
         Some(r)
     }
 
@@ -349,6 +384,11 @@ impl Book {
         self.by_cancel.first().map(|x| x.0)
     }
 
+    /// `now` 之后最早的撤单时间。
+    pub fn next_cancel_after(&self, now: i64) -> Option<i64> {
+        self.by_cancel.range((now + 1, 0)..).next().map(|x| x.0)
+    }
+
     /// 撤单时间不晚于 `until` 的、还挂着的记录，早的在前。
     pub fn cancel_due(&self, until: i64) -> Vec<Rid> {
         self.by_cancel.iter().take_while(|x| x.0 <= until).map(|x| x.1).collect()
@@ -365,6 +405,10 @@ impl Book {
     /// 撤单中、待核对的记录里，下次再试时间已到的。
     pub fn retry_due(&self, now: i64) -> Vec<Rid> {
         self.by_retry.iter().take_while(|x| x.0 <= now).map(|x| x.1).collect()
+    }
+    /// 过了撤单时间、还没撤成的（最后关头每两秒催一次，所以重试时间都在眼前）。
+    pub fn sprinting(&self, now: i64) -> impl Iterator<Item = &Arc<Pair>> {
+        self.by_retry.iter().take_while(move |x| x.0 <= now + 3_000).filter_map(|x| self.get(x.1)).filter(move |p| p.in_sprint(now))
     }
     pub fn next_retry(&self) -> Option<i64> {
         self.by_retry.first().map(|x| x.0)
@@ -463,33 +507,12 @@ impl Book {
 
     /// 占用的本金按“确认挂着”的单算（控制台显示用）。
     pub fn open_usd(&self) -> (usize, Usd) {
-        let (mut n, mut usd) = (0, Usd::ZERO);
-        for (_, p) in self.working() {
-            for (_, l) in p.legs().filter(|(_, l)| l.state == LegState::Open) {
-                n += 1;
-                usd += p.price.cost(p.shares.saturating_sub(l.filled));
-            }
-        }
-        (n, usd)
+        self.working().map(|(_, p)| open_part(p)).fold((0, Usd::ZERO), |a, b| (a.0 + b.0, a.1 + b.1))
     }
 
     /// 某天成交的金额（按看到成交的时刻）。
     pub fn traded_between(&self, from: i64, to: i64) -> (Shares, Usd) {
-        let (mut shares, mut usd) = (Shares::ZERO, Usd::ZERO);
-        for (_, p) in self.filled() {
-            for (_, l) in p.legs() {
-                let mut before = Shares::ZERO;
-                for (at, total) in &l.fills_seen {
-                    if (from..to).contains(at) {
-                        let more = total.saturating_sub(before);
-                        shares += more;
-                        usd += p.price.cost(more);
-                    }
-                    before = *total;
-                }
-            }
-        }
-        (shares, usd)
+        self.filled().map(|(_, p)| traded_part(p, from, to)).fold((Shares::ZERO, Usd::ZERO), |a, b| (a.0 + b.0, a.1 + b.1))
     }
 
     /// 核对索引和逐条重算的一致（测试和自检用）。

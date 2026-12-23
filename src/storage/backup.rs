@@ -8,14 +8,17 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::util::time::{beijing, stamp};
 
-const PREFIX: &str = "preopen-";
+/// 备份文件名的开头跟账本文件名走：模拟的（`preopen.dry-`）和真实的（`preopen-`）分得开，也分开清理。
+pub fn stem_of(db: &Path) -> String {
+    db.file_stem().and_then(|s| s.to_str()).unwrap_or("preopen").to_string()
+}
 
 /// 在线备份：分小批拷贝，不挡写入。先写临时文件，检查通过再改名。
-pub fn backup(from: &Connection, dir: &Path, now_ms: i64, tag: &str) -> Result<PathBuf, String> {
+pub fn backup(from: &Connection, dir: &Path, stem: &str, now_ms: i64, tag: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("建不了备份目录 {}：{e}", dir.display()))?;
     let day = beijing(now_ms).date;
     let clock: String = stamp(now_ms, true).chars().skip(6).filter(|c| *c != ':').collect();
-    let name = format!("{PREFIX}{day}-{clock}{}{tag}.sqlite3", if tag.is_empty() { "" } else { "-" });
+    let name = format!("{stem}-{day}-{clock}{}{tag}.sqlite3", if tag.is_empty() { "" } else { "-" });
     let (temp, path) = (dir.join(format!(".{name}.tmp")), dir.join(name));
     let done = (|| {
         let mut to = Connection::open(&temp)?;
@@ -48,14 +51,16 @@ pub fn verify(path: &Path) -> Result<i64, String> {
     conn.query_row("SELECT COUNT(*) FROM pairs", [], |r| r.get(0)).map_err(|e| e.to_string())
 }
 
-/// 全部备份，新的在前。
-pub fn list(dir: &Path) -> Vec<PathBuf> {
+/// 某个账本的全部备份，新的在前。
+pub fn list(dir: &Path, stem: &str) -> Vec<PathBuf> {
+    // 名字后面接的是日期：`preopen-2026…`
+    let mine = |n: &str| n.strip_prefix(stem).and_then(|r| r.strip_prefix('-')).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.ends_with(".sqlite3"));
     let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(".sqlite3")))
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(mine))
         .collect();
     out.sort();
     out.reverse();
@@ -63,9 +68,9 @@ pub fn list(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// 只留最近 `keep` 份（带标记的手动备份不算在内、也不删）。
-pub fn prune(dir: &Path, keep: usize) -> usize {
-    let auto = |p: &PathBuf| p.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.len() == PREFIX.len() + 17);
-    let old: Vec<PathBuf> = list(dir).into_iter().filter(auto).skip(keep).collect();
+pub fn prune(dir: &Path, stem: &str, keep: usize) -> usize {
+    let auto = |p: &PathBuf| p.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.len() == stem.len() + 18);
+    let old: Vec<PathBuf> = list(dir, stem).into_iter().filter(auto).skip(keep).collect();
     old.iter().filter(|p| std::fs::remove_file(p).is_ok()).count()
 }
 
@@ -80,13 +85,14 @@ mod tests {
         conn.execute_batch("CREATE TABLE pairs(slug TEXT, body TEXT); INSERT INTO pairs VALUES('a','{}');").unwrap();
         let out = dir.path().join("backups");
         for i in 0..5 {
-            let p = backup(&conn, &out, 1_798_048_800_000 + i * 1000, "").unwrap();
+            let p = backup(&conn, &out, "preopen", 1_798_048_800_000 + i * 1000, "").unwrap();
             assert_eq!(verify(&p), Ok(1));
         }
-        backup(&conn, &out, 1_798_048_900_000, "升级前").unwrap();
-        assert_eq!(list(&out).len(), 6);
-        assert_eq!(prune(&out, 2), 3);
-        assert_eq!(list(&out).len(), 3);
+        backup(&conn, &out, "preopen", 1_798_048_900_000, "升级前").unwrap();
+        backup(&conn, &out, "preopen.dry", 1_798_048_900_000, "").unwrap();
+        assert_eq!(list(&out, "preopen").len(), 6);
+        assert_eq!(prune(&out, "preopen", 2), 3);
+        assert_eq!((list(&out, "preopen").len(), list(&out, "preopen.dry").len()), (3, 1), "模拟的和真实的各清各的");
         std::fs::write(out.join("preopen-坏.sqlite3"), "不是数据库").unwrap();
         assert!(verify(&out.join("preopen-坏.sqlite3")).is_err());
     }

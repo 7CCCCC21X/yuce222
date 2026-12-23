@@ -36,6 +36,9 @@ use crate::storage::Store;
 use crate::util::clock::Clock;
 use crate::util::num::Usd;
 
+/// 走一遍全部记录时，一次加锁最多看这么多条。
+const SLICE: usize = 256;
+
 /// 一份生效中的设置。
 pub struct Live {
     pub config: Config,
@@ -126,20 +129,40 @@ pub struct Bells {
     pub watch: Notify,
     /// 从来不响：只等时间的循环用。
     pub never: Notify,
+    /// 测试用：下一次下单在占住位置之后崩溃一次。
+    #[doc(hidden)]
+    pub trip_up: std::sync::atomic::AtomicBool,
 }
 
 /// 后台任务：统一停止、统一等待、崩溃有记录。
+///
+/// 停止分两步：先停挂单、扫描、结算这些；撤单那一套（跑在单线程的专用运行时上）最后才停，收尾期间到点的照撤。
 pub struct Tasks {
     stop: watch::Sender<bool>,
+    last: watch::Sender<bool>,
     running: Arc<AtomicUsize>,
+    urgent: Arc<AtomicUsize>,
     idle: Arc<Notify>,
-    panics: AtomicU64,
+    panics: Arc<AtomicU64>,
 }
 
 impl Default for Tasks {
     fn default() -> Tasks {
-        Tasks { stop: watch::Sender::new(false), running: Arc::default(), idle: Arc::default(), panics: AtomicU64::new(0) }
+        Tasks { stop: watch::Sender::new(false), last: watch::Sender::new(false), running: Arc::default(), urgent: Arc::default(), idle: Arc::default(), panics: Arc::default() }
     }
+}
+
+/// 离开作用域时一定执行，中途崩溃也一样：占着的位置要还回去，不能让一张单从此没人管。
+pub struct Finally<F: FnOnce()>(Option<F>);
+impl<F: FnOnce()> Drop for Finally<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+pub fn finally<F: FnOnce()>(f: F) -> Finally<F> {
+    Finally(Some(f))
 }
 
 struct Running(Arc<AtomicUsize>, Arc<Notify>);
@@ -178,6 +201,8 @@ pub struct Engine {
     /// 停摆监视用：各环节最近一次成功的时刻。
     pub pulse: crate::recovery::watch::Pulse,
     pub started_ms: i64,
+    /// 账户打不开的原因；空 = 正常。打不开时账本一个字都不改，也不跑任何交易循环。
+    pub closed: String,
     /// 交易运行时。
     pub core: Handle,
     /// 撤单专用运行时。
@@ -196,6 +221,7 @@ pub struct Parts {
     pub config: Config,
     pub state: State,
     pub quotes: Quotes,
+    pub closed: String,
     pub core: Handle,
     pub urgent: Handle,
 }
@@ -232,6 +258,7 @@ impl Engine {
             recon: Default::default(),
             pulse: Default::default(),
             started_ms: now,
+            closed: p.closed,
             core: p.core,
             urgent: p.urgent,
         }))
@@ -257,9 +284,44 @@ impl Engine {
         (live, changed)
     }
 
+    /// 分小段加锁走一遍记录，挑出 `pick` 要的。每段只占锁几十微秒，走完上万条也不会让撤单等它。
+    /// `next`：从某个编号起的记录；`pick` 在锁里执行，只看这一条，别做重的事。
+    fn walk<T>(
+        &self,
+        next: impl for<'a> Fn(&'a Book, Rid) -> Box<dyn Iterator<Item = (Rid, &'a Arc<Pair>)> + 'a>,
+        mut pick: impl FnMut(&State, Rid, &Arc<Pair>) -> Option<T>,
+    ) -> Vec<T> {
+        let (mut out, mut from) = (vec![], 0);
+        loop {
+            let st = self.lock();
+            let mut n = 0;
+            for (id, p) in next(&st.book, from).take(SLICE) {
+                (from, n) = (id + 1, n + 1);
+                out.extend(pick(&st, id, p));
+            }
+            MutexGuard::unlock_fair(st);
+            if n < SLICE {
+                return out;
+            }
+        }
+    }
+
+    /// 没结清的记录里挑。
+    pub fn pick_working<T>(&self, pick: impl FnMut(&State, Rid, &Arc<Pair>) -> Option<T>) -> Vec<T> {
+        self.walk(|b, from| Box::new(b.working_from(from)), pick)
+    }
+    /// 有过成交的记录里挑。
+    pub fn pick_filled<T>(&self, pick: impl FnMut(&State, Rid, &Arc<Pair>) -> Option<T>) -> Vec<T> {
+        self.walk(|b, from| Box::new(b.filled_from(from)), pick)
+    }
+    /// 全部记录里挑。
+    pub fn pick_all<T>(&self, pick: impl FnMut(&State, Rid, &Arc<Pair>) -> Option<T>) -> Vec<T> {
+        self.walk(|b, from| Box::new(b.from(from)), pick)
+    }
+
     /// 用当前状态做一次判断。
     pub fn judge<R>(&self, st: &State, live: &Live, f: impl FnOnce(&Judge) -> R) -> R {
-        let cooling = self.api.pick_key(Group::Place).budget.cooling(Group::Place).map(|c| c.to_string());
+        let cooling = self.api.trouble(Group::Place);
         let unwritten = self.store.failing().map(|(_, why)| why);
         f(&Judge { gate: &st.gate, book: &st.book, live, now: self.now(), cooling, unwritten })
     }
@@ -329,14 +391,27 @@ impl Engine {
         let _ = rx.wait_for(|s| *s).await;
     }
 
-    /// 起一个后台任务。崩溃时写日志，不影响其他任务。
+    /// 停止的最后一步到了：只有撤单那一套看这个。
+    pub fn finished(&self) -> bool {
+        *self.tasks.last.borrow()
+    }
+    pub async fn until_finished(&self) {
+        let mut rx = self.tasks.last.subscribe();
+        let _ = rx.wait_for(|s| *s).await;
+    }
+
+    /// 起一个后台任务。崩溃时记数、提醒，不影响其他任务。
     pub fn spawn(&self, on: &Handle, name: &'static str, f: impl Future<Output = ()> + Send + 'static) {
-        self.tasks.running.fetch_add(1, Ordering::AcqRel);
-        let guard = Running(self.tasks.running.clone(), self.tasks.idle.clone());
+        let urgent = on.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread;
+        let count = if urgent { &self.tasks.urgent } else { &self.tasks.running };
+        count.fetch_add(1, Ordering::AcqRel);
+        let guard = Running(count.clone(), self.tasks.idle.clone());
+        let (panics, notes) = (self.tasks.panics.clone(), self.notes.clone());
         on.spawn(async move {
             let _guard = guard;
             if AssertUnwindSafe(f).catch_unwind().await.is_err() {
-                tracing::error!("任务“{name}”崩溃了，已单独停下，其余照常");
+                panics.fetch_add(1, Ordering::Relaxed);
+                notes.tell(&format!("stall:once:{name}"), format!("⚠️ 内部任务“{name}”有一次崩溃了，其余照常；涉及的单由撤单循环接着核对。请把日志发给开发者"));
             }
         });
     }
@@ -348,10 +423,12 @@ impl Engine {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let me = self.clone();
+        let urgent = on.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread;
+        let over = move |e: &Engine| if urgent { e.finished() } else { e.stopping() };
         self.spawn(on, name, async move {
-            while !me.stopping() {
+            while !over(&me) {
                 let ended = AssertUnwindSafe(make(me.clone())).catch_unwind().await;
-                if me.stopping() {
+                if over(&me) {
                     return;
                 }
                 me.tasks.panics.fetch_add(ended.is_err() as u64, Ordering::Relaxed);
@@ -367,23 +444,30 @@ impl Engine {
         });
     }
 
-    /// 通知所有循环停下。
+    /// 通知各循环停下；撤单照跑，等到 [`Engine::finish_stop`]。
     pub fn begin_stop(&self) {
         self.lock().gate.stopping = true;
         self.tasks.stop.send_replace(true);
-        self.timer.arm(None);
         let b = &self.bells;
-        for bell in [&b.scan, &b.place, &b.cancel, &b.account, &b.settle, &b.redeem, &b.ready, &b.house, &b.watch] {
+        for bell in [&b.scan, &b.place, &b.account, &b.settle, &b.redeem, &b.ready, &b.house, &b.watch] {
             bell.notify_waiters();
             bell.notify_one();
         }
     }
 
-    /// 等后台任务收尾；返回还没停下的个数。
-    pub async fn wait_idle(&self, limit: Duration) -> usize {
+    /// 最后一步：撤单那一套也停下。
+    pub fn finish_stop(&self) {
+        self.tasks.last.send_replace(true);
+        self.timer.arm(None);
+        self.bells.cancel.notify_one();
+    }
+
+    /// 等后台任务收尾；`urgent` = 等撤单那一套，否则等其余的。返回还没停下的个数。
+    pub async fn wait_idle(&self, limit: Duration, urgent: bool) -> usize {
         let until = Instant::now() + limit;
+        let count = if urgent { &self.tasks.urgent } else { &self.tasks.running };
         loop {
-            let left = self.tasks.running.load(Ordering::Acquire);
+            let left = count.load(Ordering::Acquire);
             if left == 0 || Instant::now() >= until {
                 return left;
             }
@@ -393,14 +477,29 @@ impl Engine {
 
     /// 撤单循环最近转过（10 秒内）。
     pub fn cancel_alive(&self) -> bool {
-        self.now() - self.pulse.cancel.load(Ordering::Relaxed) < 10_000
+        !self.closed.is_empty() || self.now() - self.pulse.cancel.load(Ordering::Relaxed) < 10_000
+    }
+
+    /// 账户打不开时的说明：还有多少单没人管、最晚什么时候自动失效。
+    pub fn closed_words(&self) -> String {
+        let now = self.now();
+        let left = self.pick_working(|_, _, p| Some((p.resting(now), p.rest_until())).filter(|x| x.0 > 0));
+        let rest = match left.iter().map(|x| x.1).max() {
+            Some(last) => format!(
+                "账本里还有 {} 张单可能挂着，本程序现在撤不了，要靠签名到期自动失效（最晚 {}）",
+                left.iter().map(|x| x.0).sum::<usize>(),
+                crate::util::time::stamp(last, false)
+            ),
+            None => "账本里没有挂着的单".into(),
+        };
+        format!("账户没有打开：{}。不会挂新单，账本原样没动；{rest}。改好配置后马上重启本程序", self.closed)
     }
 
     pub fn panics(&self) -> u64 {
         self.tasks.panics.load(Ordering::Relaxed)
     }
     pub fn tasks_running(&self) -> usize {
-        self.tasks.running.load(Ordering::Relaxed)
+        self.tasks.running.load(Ordering::Relaxed) + self.tasks.urgent.load(Ordering::Relaxed)
     }
 
     /// 等一只铃，最多等 `ms`；停止时马上返回。

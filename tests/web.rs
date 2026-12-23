@@ -3,6 +3,7 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
 use std::sync::Arc;
 
 use common::rig::{env, Opts, Rig, KEY, NOON};
@@ -110,14 +111,103 @@ fn nothing_is_shown_before_signing_in() {
     assert_eq!(call(c.at, "GET", "/", &[("host", "bot.example.com")], "").status, 200);
 }
 
+/// 登录一次；`from`：代理转告的来源地址。返回状态码和设备编号。
+fn attempt(at: SocketAddr, password: &str, from: &str, device: &str) -> (u16, Option<String>) {
+    let body = json!({"user": "admin", "password": password}).to_string();
+    let a = call(at, "POST", "/api/login", &[("x-forwarded-for", from), ("cookie", device)], &body);
+    let device = a.head.lines().filter_map(|l| l.split_once(": ")).find(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && v.starts_with("preopen_device=")).map(|(_, v)| v.split(';').next().unwrap().to_string());
+    (a.status, device)
+}
+
 #[test]
-fn guessing_is_slowed_down() {
+fn guessing_is_slowed_down_without_locking_out_the_owner() {
     let c = console(&[]);
-    let bad = json!({"user": "admin", "password": "wrong-password"}).to_string();
-    let seen: Vec<u16> = (0..7).map(|_| call(c.at, "POST", "/api/login", &[], &bad).status).collect();
+    let (ok, device) = attempt(c.at, "admin-password-1", "198.51.100.7", "");
+    assert_eq!(ok, 200);
+    let device = device.expect("新设备拿到编号");
+    let seen: Vec<u16> = (0..7).map(|_| attempt(c.at, "wrong-password", "203.0.113.9", "").0).collect();
     assert_eq!(seen, [401, 401, 401, 401, 401, 429, 429]);
-    let right = json!({"user": "admin", "password": "admin-password-1"}).to_string();
-    assert_eq!(call(c.at, "POST", "/api/login", &[], &right).status, 429, "锁定期间对的口令也要等");
+    assert_eq!(attempt(c.at, "admin-password-1", "203.0.113.9", "").0, 429, "锁定期间对的口令也要等");
+    // 自己写在前面的假地址不算数，只认代理加上的最后一个
+    assert_eq!(attempt(c.at, "wrong-password", "1.1.1.1, 203.0.113.9", "").0, 429);
+    // 主人从别处、或者用登录过的设备，照样进得来
+    assert_eq!(attempt(c.at, "admin-password-1", "198.51.100.8", "").0, 200);
+    assert_eq!(attempt(c.at, "admin-password-1", "203.0.113.9", &device), (200, None));
+    assert!(c.r.eng().notes.recent(20).iter().any(|n| n.text.contains("203.0.113.9")), "有人乱试时提醒");
+}
+
+#[test]
+fn nobody_gets_extra_guesses() {
+    let c = console(&[]);
+    // 拿只读口令也不能给猜管理员口令的次数清零
+    let mut seen = vec![];
+    for _ in 0..3 {
+        seen.extend((0..2).map(|_| attempt(c.at, "wrong-password", "203.0.113.9", "").0));
+        seen.push(attempt(c.at, "viewer-password-1", "203.0.113.9", "").0);
+    }
+    assert_eq!(seen[..5], [401, 401, 200, 401, 401], "{seen:?}");
+    assert!(seen[6..].contains(&429), "{seen:?}");
+    // 同时发来一堆，也只放行规定的次数
+    let at = c.at;
+    let all: Vec<_> = (0..16).map(|_| std::thread::spawn(move || attempt(at, "wrong-password", "203.0.113.10", "").0)).collect();
+    let all: Vec<u16> = all.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(all.iter().filter(|s| **s == 429).count() >= 11, "{all:?}");
+    // 发完就断开的也算次数
+    for _ in 0..8 {
+        let body = json!({"user": "admin", "password": "wrong-password"}).to_string();
+        let mut s = TcpStream::connect(at).unwrap();
+        let _ = s.write_all(format!("POST /api/login HTTP/1.1\r\nhost: {at}\r\nx-forwarded-for: 203.0.113.11\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes());
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(attempt(at, "wrong-password", "203.0.113.11", "").0, 429);
+}
+
+#[test]
+fn a_new_password_ends_old_logins() {
+    let mut c = console(&[]);
+    let (admin, _) = login(c.at, "admin-password-1");
+    let (viewer, _) = login(c.at, "viewer-password-1");
+    let i = c.r.env.insert("WEB_PASSWORD_HASH".into(), hash_password("another-password-2").unwrap());
+    assert!(i.is_some());
+    c.r.restart();
+    let saved = c.r.app.as_mut().unwrap().web_sessions.take();
+    c.at = open(&c.r, saved.as_ref());
+    let me = |cookie: &str| call(c.at, "GET", "/api/me", &[("cookie", cookie)], "").status;
+    assert_eq!((me(&admin), me(&viewer)), (401, 200), "只有换过口令的那个作废");
+}
+
+#[test]
+fn an_open_page_stops_updating_after_signing_out() {
+    let c = console(&[]);
+    let (cookie, csrf) = login(c.at, "admin-password-1");
+    let mut s = TcpStream::connect(c.at).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    s.write_all(format!("GET /api/events HTTP/1.1\r\nhost: {}\r\ncookie: {cookie}\r\n\r\n", c.at).as_bytes()).unwrap();
+    let mut buf = [0u8; 4096];
+    assert!(s.read(&mut buf).unwrap() > 0);
+    assert_eq!(call(c.at, "POST", "/api/logout", &[("cookie", &cookie), ("x-csrf", &csrf)], r#"{"all":true}"#).status, 200);
+    // 推送要在下一次之前断开：读到结束为止，而不是一直有新数据
+    let until = std::time::Instant::now() + Duration::from_secs(6);
+    let ended = loop {
+        match s.read(&mut buf) {
+            Ok(0) => break true,
+            Ok(n) if String::from_utf8_lossy(&buf[..n]).contains("0\r\n\r\n") => break true,
+            Ok(_) if std::time::Instant::now() < until => {}
+            _ => break false,
+        }
+    };
+    assert!(ended, "退出之后还在推送");
+}
+
+#[test]
+fn a_viewer_can_sign_out_but_nothing_else() {
+    let c = console(&[]);
+    let (cookie, csrf) = login(c.at, "viewer-password-1");
+    let post = |path: &str, body: &str| call(c.at, "POST", path, &[("cookie", &cookie), ("x-csrf", &csrf)], body).status;
+    assert_eq!(post("/api/logout", r#"{"all":true}"#), 403, "不能让别人退出");
+    assert_eq!(post("/api/logout", "{}"), 200);
+    assert_eq!(call(c.at, "GET", "/api/me", &[("cookie", &cookie)], "").status, 401);
 }
 
 #[test]
@@ -143,10 +233,12 @@ fn changes_need_an_admin_the_token_and_the_same_site() {
     assert!(c.r.eng().lock().gate.paused.is_some());
     // 身份、密钥、模拟开关只能在配置文件里改
     for k in ["PREDICT_PRIVATE_KEY", "PREDICT_API_KEY", "DRY_RUN", "LIVE_CONFIRM", "WEB_PASSWORD_HASH", "PATH"] {
-        let a = act(&admin, &csrf, &[], "settings/apply", &json!({"changes": {k: "x"}}).to_string());
+        let a = act(&admin, &csrf, &[], "settings/apply", &json!({"changes": {k: "x"}, "confirm": true}).to_string());
         assert_eq!(a.status, 400, "{k}：{}", a.body);
     }
-    assert_eq!(act(&admin, &csrf, &[], "settings/apply", r#"{"changes":{"PREOPEN_SHARES":"0"}}"#).status, 400, "不合规的值");
+    assert_eq!(act(&admin, &csrf, &[], "settings/apply", r#"{"changes":{"PREOPEN_SHARES":"0"},"confirm":true}"#).status, 400, "不合规的值");
+    assert_eq!(act(&admin, &csrf, &[], "settings/apply", r#"{"changes":{"PREOPEN_SHARES":"20"}}"#).status, 409, "没有确认");
+    assert_eq!(act(&admin, &csrf, &[], "act/foreign", r#"{"confirm":true}"#).status, 400, "要写明怎么处理");
     assert_eq!(act(&admin, &csrf, &[], "settings/apply", "不是 JSON").status, 400);
     assert_eq!(act(&admin, &csrf, &[], "settings/apply", &"x".repeat(100_000)).status, 413, "过大的请求");
 }

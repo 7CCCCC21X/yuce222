@@ -110,7 +110,7 @@ impl Rig {
     pub fn crash(&mut self) {
         let app = self.app.take().unwrap();
         app.eng.store.break_writes(true);
-        app.stop();
+        app.kill();
     }
 
     pub fn app(&self) -> &App {

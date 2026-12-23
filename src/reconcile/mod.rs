@@ -222,7 +222,7 @@ impl Reconcile {
 }
 
 pub async fn run(eng: Arc<Engine>) {
-    eng.clock.sleep_ms(FIRST_MS).await;
+    eng.ring_or(&eng.bells.never, FIRST_MS).await;
     while !eng.stopping() {
         let live = eng.live();
         if live.config.reconcile && !live.config.dry_run && eng.lock().gate.not_ready.is_empty() {

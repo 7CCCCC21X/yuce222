@@ -6,6 +6,7 @@
 //! - 其余（超时、断线、5xx、应答读不懂）：结果未知，绝不重新下单，只按订单哈希去查。
 
 use std::fmt;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,11 +17,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::runtime::Handle;
 
-use super::conn::{Answer, Endpoint, Fault, Lane, LaneStatus, Trip};
+use super::conn::{Answer, Endpoint, Fault, Lane, LaneStatus, NetError, Route, Trip, ALERT};
 use super::pacer::{Budget, Class, Group, Limits};
 use super::paper::Paper;
 use crate::market::listing::{parse_category, parse_rounds, Listing, Protocol};
-use crate::metrics::{Metrics, Stage};
+use crate::metrics::{Count, Metrics, Stage};
 use crate::signing::Wallet;
 use crate::util::clock::{parse_http_date, Clock};
 use crate::util::jsonx::{scalar, str_of, wei};
@@ -28,10 +29,20 @@ use crate::util::text::{brief, clean};
 
 const API_TIMEOUT: Duration = Duration::from_secs(12);
 const ORDER_TIMEOUT: Duration = Duration::from_secs(20);
-/// 登录凭证到期前这么久就换新。
-const JWT_MARGIN_MS: i64 = 300_000;
-/// 后台提前更新登录凭证的时间。
+/// 登录凭证离到期不到这么久，就当作已经过期。
+const JWT_MARGIN_MS: i64 = 10_000;
+/// 后台至少提前这么久换新的登录凭证（寿命过半也换）。
 const JWT_REFRESH_MS: i64 = 900_000;
+/// 等着用凭证时，登录的每一步最多等这么久。
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(3);
+/// 登录刚失败过：这么久之内别的请求直接用这个结果，不排着队一个个再试。
+const LOGIN_AGAIN_MS: i64 = 1_000;
+/// 被拒绝访问的 Key 停用多久。
+const KEY_OFF_US: i64 = 60_000_000;
+/// 撤单这么久没有应答，换一条连接再发一份；再过一会儿还没有，新建一条连接再发。
+const HEDGES: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1_200)];
+/// 接连这么多次 403，才认定是 Key 的问题。
+const DENIED_MAX: u32 = 3;
 /// 一次撤单请求最多几张（官方文档的上限）。
 pub const REMOVE_MAX: usize = 100;
 
@@ -47,8 +58,10 @@ pub enum ErrKind {
     Limited,
     /// Predict 明确拒绝。
     Refused,
-    /// 登录、权限、接口地址的问题：换一批也一样。
+    /// 权限、接口地址的问题：换一批也一样。
     Access,
+    /// 登录没成：请求没有发出去。
+    NoLogin,
     /// 404。
     Missing,
     /// 没等到应答、断线、5xx、应答读不懂：结果未知。
@@ -71,15 +84,17 @@ pub struct ApiError {
     pub text: String,
     /// 请求写进套接字的时刻；没有发出去是 None。
     pub wire: Option<Instant>,
+    /// 走的哪条连接，重发时换一条；0 = 不知道。
+    pub spot: usize,
 }
 
 impl ApiError {
     pub fn new(kind: ErrKind, text: impl Into<String>) -> ApiError {
-        ApiError { kind, status: 0, code: String::new(), text: text.into(), wire: None }
+        ApiError { kind, status: 0, code: String::new(), text: text.into(), wire: None, spot: 0 }
     }
     /// 请求确定没有被处理。
     pub fn unprocessed(&self) -> bool {
-        matches!(self.kind, ErrKind::Cooling | ErrKind::NotSent | ErrKind::Limited | ErrKind::DryRun | ErrKind::Held)
+        matches!(self.kind, ErrKind::Cooling | ErrKind::NotSent | ErrKind::NoLogin | ErrKind::Limited | ErrKind::DryRun | ErrKind::Held)
     }
 }
 
@@ -105,6 +120,15 @@ struct Jwt {
     token: String,
     /// 到期（毫秒）；0 = 没写。
     exp_ms: i64,
+    /// 什么时候拿到的。
+    got_ms: i64,
+}
+
+impl Jwt {
+    /// 该在后台换新的了：离到期不远，或者寿命过半。留足余量，登录接口坏上几个小时也不影响撤单。
+    fn aging(&self, now: i64) -> bool {
+        self.exp_ms > 0 && (now >= self.exp_ms - JWT_REFRESH_MS || now >= self.got_ms + (self.exp_ms - self.got_ms) / 2)
+    }
 }
 
 /// 一把接口 Key：自己的额度、自己的登录。
@@ -114,8 +138,31 @@ pub struct Key {
     jwt: ArcSwapOption<Jwt>,
     login: tokio::sync::Mutex<()>,
     login_error: parking_lot::Mutex<String>,
-    /// 被拒绝访问的 Key 停用到这个时刻（微秒）。
+    /// 最近一次登录失败：（时刻, 错误）。
+    login_failed: parking_lot::Mutex<Option<(i64, ApiError)>>,
+    /// 被拒绝访问、登录不上的 Key 停用到这个时刻（微秒）：这段时间里换别的 Key。
     off_until: std::sync::atomic::AtomicI64,
+    off_why: parking_lot::Mutex<String>,
+    /// 接连被拒绝访问几次。
+    denied: std::sync::atomic::AtomicU32,
+}
+
+impl Key {
+    /// 停用一会儿。不停用的话，它一次都没用成、用量总是最低，会一直排在最前面被挑中。
+    pub fn put_aside(&self, now_us: i64, why: &str) {
+        *self.off_why.lock() = why.to_string();
+        self.off_until.store(now_us + KEY_OFF_US, Relaxed);
+    }
+    fn usable(&self, now_us: i64) -> bool {
+        self.off_until.load(Relaxed) <= now_us
+    }
+    /// 停用着的话，为什么。
+    pub fn off(&self, now_us: i64) -> Option<String> {
+        (!self.usable(now_us)).then(|| self.off_why.lock().clone())
+    }
+    pub fn login_error(&self) -> String {
+        self.login_error.lock().clone()
+    }
 }
 
 /// 下单成功的应答。
@@ -307,7 +354,7 @@ fn http_error(status: u16, body: &[u8]) -> ApiError {
     if !why.is_empty() {
         text += &format!("：{why}");
     }
-    ApiError { kind, status, code, text: clean(&text), wire: None }
+    ApiError { status, code, ..ApiError::new(kind, clean(&text)) }
 }
 
 fn jwt_expiry_ms(token: &str) -> i64 {
@@ -350,6 +397,8 @@ pub struct Predict {
     wallet: Arc<Wallet>,
     /// 模拟运行：除登录外的写请求一律不发。
     dry: bool,
+    /// 真实环境但账户打不开：什么写请求、登录后的读都不发，也绝不用模拟挂单簿代替。
+    closed: std::sync::atomic::AtomicBool,
     /// 模拟运行时的挂单簿：只在本进程里，永远不成交。
     pub paper: Paper,
     metrics: Arc<Metrics>,
@@ -370,6 +419,7 @@ struct Ask<'a> {
     /// 401 不代表登录失效（按哈希撤一张 Predict 不认识的单也回 401）。
     keep_login: bool,
     gate: Option<LastCheck<'a>>,
+    route: Route,
 }
 
 impl Predict {
@@ -390,7 +440,7 @@ impl Predict {
         let names: &[String] = if keys.is_empty() { &empty } else { keys };
         Ok(Predict {
             lanes: Lanes {
-                cancel: Lane::start("撤单", endpoint.clone(), 2, cancel),
+                cancel: Lane::start_with("撤单", endpoint.clone(), 2, cancel, ALERT),
                 order: Lane::start("下单", endpoint.clone(), 2, core),
                 scan: Lane::start("扫描", endpoint.clone(), 2, core),
                 bulk: Lane::start("账户", endpoint, 1, core),
@@ -404,13 +454,17 @@ impl Predict {
                         jwt: ArcSwapOption::empty(),
                         login: tokio::sync::Mutex::new(()),
                         login_error: Default::default(),
+                        login_failed: Default::default(),
                         off_until: i64::MIN.into(),
+                        off_why: Default::default(),
+                        denied: Default::default(),
                     })
                 })
                 .collect(),
             clock,
             wallet,
             dry,
+            closed: false.into(),
             paper: Paper::default(),
             metrics,
             page: page as usize,
@@ -419,6 +473,10 @@ impl Predict {
 
     pub fn is_dry(&self) -> bool {
         self.dry
+    }
+    /// 账户打不开：从此只能读公开的市场信息。
+    pub fn close(&self) {
+        self.closed.store(true, Relaxed);
     }
     pub fn main(&self) -> &Arc<Key> {
         &self.keys[0]
@@ -451,7 +509,7 @@ impl Predict {
         }
     }
 
-    /// 额外的 Key 里挑一把现在不在冷却的；都不行时用主 Key。
+    /// 几把 Key 里挑一把没停用、不在冷却的，越闲越先；都不行时用主 Key。
     pub fn pick_key(&self, group: Group) -> &Arc<Key> {
         if self.keys.len() == 1 {
             return &self.keys[0];
@@ -459,13 +517,27 @@ impl Predict {
         let now = self.clock.now_us();
         self.keys
             .iter()
-            .filter(|k| k.off_until.load(std::sync::atomic::Ordering::Relaxed) <= now && k.budget.cooling(group).is_none())
-            .min_by_key(|k| {
-                let s = &k.budget.status()[if group.trading() { 0 } else { 1 }];
-                // 用掉的比例，越闲越先
-                (s.last_minute as f64 / s.pace.max(1.0) * 1000.0) as i64
-            })
-            .unwrap_or(&self.keys[0])
+            .filter(|k| k.usable(now) && k.budget.cooling(group).is_none())
+            .min_by_key(|k| k.budget.load(group))
+            .unwrap_or_else(|| self.home())
+    }
+
+    /// 固定用一把 Key 的事（翻页读账户）：主 Key，它停用时换下一把。
+    pub fn home(&self) -> &Arc<Key> {
+        let now = self.clock.now_us();
+        self.keys.iter().find(|k| k.usable(now)).unwrap_or(&self.keys[0])
+    }
+
+    /// 现在一把 Key 都用不了的原因。只读原子数，不拿锁。
+    pub fn trouble(&self, group: Group) -> Option<String> {
+        let now = self.clock.now_us();
+        if self.keys.iter().any(|k| k.usable(now) && k.budget.cooling(group).is_none()) {
+            return None;
+        }
+        match self.keys.iter().find(|k| k.usable(now)).and_then(|k| k.budget.cooling(group)) {
+            Some(c) => Some(c.to_string()),
+            None => Some("接口 Key 被拒绝访问或登录不上，一分钟后再试".into()),
+        }
     }
 
     async fn once(&self, a: &Ask<'_>, token: Option<&str>) -> ApiResult<Answer> {
@@ -474,12 +546,16 @@ impl Predict {
         if self.dry && a.method != "GET" && a.path != "/v1/auth" {
             return Err(ApiError::new(ErrKind::DryRun, "模拟运行：没有发送真实请求"));
         }
+        if (a.signed || a.method != "GET") && self.closed.load(Relaxed) {
+            return Err(ApiError::new(ErrKind::Access, "账户没有打开，没有发送请求"));
+        }
         let budget = &a.key.budget;
-        let waited = budget.take(group, a.class).await.map_err(|c| ApiError::new(ErrKind::Cooling, c.to_string()))?;
+        let turn = budget.take(group, a.class).await.map_err(|c| ApiError::new(ErrKind::Cooling, c.to_string()))?;
         if group == Group::Place {
-            self.metrics.record(Stage::PlaceQueue, waited);
+            self.metrics.record(Stage::PlaceQueue, turn.waited);
         }
         if let Some(why) = a.gate.and_then(|g| g()) {
+            budget.refund(group, &turn);
             return Err(ApiError::new(ErrKind::Held, why));
         }
         let mut headers: Vec<(&'static str, String)> = vec![("accept", "application/json".into()), ("user-agent", AGENT.into())];
@@ -493,12 +569,20 @@ impl Predict {
             headers.push(("authorization", format!("Bearer {t}")));
         }
         let sent = self.clock.now_us();
-        let answer = self.lane(a.via).send(a.method, &a.path, &headers, a.body.clone(), self.clock.real(a.wait)).await;
+        let wait = self.clock.real(a.wait);
+        let answer = if group == Group::Cancel {
+            self.hedged(a, &headers, wait).await
+        } else {
+            self.lane(a.via).send_by(a.method, &a.path, &headers, a.body.clone(), wait, &a.route).await
+        };
         let mut answer = answer.map_err(|e| {
             let kind = if e.fault == Fault::NotSent { ErrKind::NotSent } else { ErrKind::Unknown };
-            ApiError { wire: e.wire, ..ApiError::new(kind, clean(&e.text)) }
+            if kind == ErrKind::NotSent {
+                budget.refund(group, &turn);
+            }
+            ApiError { wire: e.wire, spot: a.route.used.load(Relaxed), ..ApiError::new(kind, clean(&e.text)) }
         })?;
-        budget.note_answer(group, answer.status, &answer.headers);
+        budget.note_answer_to(group, answer.status, &answer.headers, sent);
         if let Some(date) = answer.headers.get("date").and_then(|v| v.to_str().ok()).and_then(parse_http_date) {
             self.clock.note_server_date(date, sent, self.clock.at(answer.trip.head));
         }
@@ -512,13 +596,70 @@ impl Predict {
             answer.body = out.into();
         }
         if !(200..300).contains(&answer.status) {
-            return Err(ApiError { wire: Some(answer.trip.wire), ..http_error(answer.status, &answer.body) });
+            let spot = a.route.used.load(Relaxed);
+            return Err(ApiError { wire: Some(answer.trip.wire), spot, ..http_error(answer.status, &answer.body) });
         }
         Ok(answer)
     }
 
+    /// 撤单：一会儿没有应答，就在另一条连接上再发一份；还没有，就新建一条连接再发。哪份先有结果用哪份。
+    /// 撤单重复发没有害处，悄悄断掉的连接却会让人白等好几秒。
+    async fn hedged(&self, a: &Ask<'_>, headers: &[(&'static str, String)], wait: Duration) -> Result<Answer, NetError> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        let lane = self.lane(a.via);
+        let began = Instant::now();
+        let first = &a.route;
+        let (second, third) = (Route::default(), Route::fresh());
+        let send = |n: usize, route| async move {
+            let left = wait.saturating_sub(began.elapsed());
+            (n, lane.send_by(a.method, &a.path, headers, a.body.clone(), left, route).await)
+        };
+        let mut flying = FuturesUnordered::new();
+        flying.push(send(0, first));
+        // 测试里时钟走得快，补发的等待不能跟着缩得太短
+        let due = HEDGES.map(|d| self.clock.real(d).max(d.mul_f64(0.2)));
+        let (mut stage, mut failed) = (0, None);
+        loop {
+            let next = due.get(stage).map(|d| (began + *d).into());
+            let got = match next {
+                Some(at) => tokio::time::timeout_at(at, flying.next()).await,
+                None => Ok(flying.next().await),
+            };
+            match got {
+                Ok(Some((n, Ok(mut answer)))) => {
+                    if n > 0 {
+                        lane.doubt(first.used.load(Relaxed), began);
+                    }
+                    // 写出的时刻按最早那一份算：调度误差说的是第一次什么时候发出去
+                    answer.trip.wire = lane.written(first).unwrap_or(answer.trip.wire).min(answer.trip.wire);
+                    return Ok(answer);
+                }
+                // 没有别的在路上了：马上告诉上面，由它决定怎么重发
+                Ok(Some((_, Err(e)))) => {
+                    let e = failed.get_or_insert(e);
+                    if flying.is_empty() {
+                        return Err(e.clone());
+                    }
+                }
+                Ok(None) => return Err(failed.unwrap_or(NetError { fault: Fault::Broken, text: "没有结果".into(), wire: None })),
+                Err(_) => {
+                    stage += 1;
+                    a.key.budget.also(Group::Cancel);
+                    self.metrics.add(Count::CancelResent, 1);
+                    let route = if stage == 1 {
+                        second.avoid.store(first.used.load(Relaxed), Relaxed);
+                        &second
+                    } else {
+                        &third
+                    };
+                    flying.push(send(stage, route));
+                }
+            }
+        }
+    }
+
     async fn call(&self, a: Ask<'_>) -> ApiResult<Answer> {
-        if !a.signed {
+        if !a.signed || self.closed.load(Relaxed) {
             return self.once(&a, None).await;
         }
         let jwt = self.token(a.key).await?;
@@ -530,7 +671,25 @@ impl Predict {
                     a.key.jwt.store(None);
                 }
                 let jwt = self.token(a.key).await?;
-                self.once(&a, Some(&jwt.token)).await
+                let again = self.once(&a, Some(&jwt.token)).await;
+                if let Err(e) = again.as_ref().map_err(|e| e.clone()) {
+                    if e.status == 401 {
+                        // 刚换的凭证也不认：这把 Key 不能用了
+                        a.key.put_aside(self.clock.now_us(), &e.text);
+                    }
+                }
+                again
+            }
+            Err(e) if e.status == 403 => {
+                // 一次 403 可能只是那一张单的问题；接连几次都是，就是这把 Key 被停了
+                if a.key.denied.fetch_add(1, Relaxed) + 1 >= DENIED_MAX {
+                    a.key.put_aside(self.clock.now_us(), &e.text);
+                }
+                Err(e)
+            }
+            Ok(answer) => {
+                a.key.denied.store(0, Relaxed);
+                Ok(answer)
             }
             r => r,
         }
@@ -549,6 +708,7 @@ impl Predict {
             gzip: false,
             keep_login: false,
             gate: None,
+            route: Route::default(),
         }
     }
 
@@ -565,6 +725,7 @@ impl Predict {
             gzip: false,
             keep_login: false,
             gate: None,
+            route: Route::default(),
         }
     }
 
@@ -574,6 +735,7 @@ impl Predict {
         key.jwt.load_full().filter(|j| j.exp_ms == 0 || self.clock.now_ms() < j.exp_ms - margin)
     }
 
+    /// 发请求用的凭证。换新由后台提前做；这里只要还没过期就直接用，撤单不为换凭证等一个来回。
     async fn token(&self, key: &Arc<Key>) -> ApiResult<Arc<Jwt>> {
         if let Some(j) = self.fresh(key, JWT_MARGIN_MS) {
             return Ok(j);
@@ -582,12 +744,18 @@ impl Predict {
         if let Some(j) = self.fresh(key, JWT_MARGIN_MS) {
             return Ok(j);
         }
-        self.sign_in(key).await
+        // 前面排队的刚试过：大家用同一个结果
+        let failed = key.login_failed.lock().clone();
+        if let Some((_, e)) = failed.filter(|(at, _)| self.clock.now_ms() - at < LOGIN_AGAIN_MS) {
+            return Err(e);
+        }
+        self.sign_in(key, LOGIN_TIMEOUT).await
     }
 
-    async fn sign_in(&self, key: &Arc<Key>) -> ApiResult<Arc<Jwt>> {
+    async fn sign_in(&self, key: &Arc<Key>, wait: Duration) -> ApiResult<Arc<Jwt>> {
         let done = async {
-            let ask = self.get(key, "/v1/auth/message".into(), Via::Order, Class::Fresh, false);
+            let mut ask = self.get(key, "/v1/auth/message".into(), Via::Order, Class::Fresh, false);
+            ask.wait = wait;
             let answer: Value = json_of(&self.once(&ask, None).await?)?;
             let message = answer.pointer("/data/message").and_then(Value::as_str).unwrap_or("");
             if message.is_empty() {
@@ -595,7 +763,7 @@ impl Predict {
             }
             let signature = self.wallet.sign_login(message).map_err(|e| ApiError::new(ErrKind::Access, e.to_string()))?;
             let body = json!({"signer": self.wallet.maker_text(), "signature": signature, "message": message}).to_string();
-            let mut ask = self.post(key, "/v1/auth", body, Via::Order, Class::Fresh, API_TIMEOUT);
+            let mut ask = self.post(key, "/v1/auth", body, Via::Order, Class::Fresh, wait);
             ask.signed = false;
             let answer: Value = json_of(&self.once(&ask, None).await?)?;
             // 应答本身绝不进日志：里面有凭证
@@ -603,13 +771,28 @@ impl Predict {
             if token.is_empty() {
                 return Err(ApiError::new(ErrKind::Unknown, "登录没有返回凭证"));
             }
-            Ok(Arc::new(Jwt { exp_ms: jwt_expiry_ms(&token), token }))
+            Ok(Arc::new(Jwt { exp_ms: jwt_expiry_ms(&token), token, got_ms: self.clock.now_ms() }))
         }
         .await;
-        *key.login_error.lock() = done.as_ref().err().map(|e| e.text.clone()).unwrap_or_default();
-        let jwt = done?;
-        key.jwt.store(Some(jwt.clone()));
-        Ok(jwt)
+        match done {
+            Ok(jwt) => {
+                key.login_error.lock().clear();
+                *key.login_failed.lock() = None;
+                key.off_until.store(i64::MIN, Relaxed);
+                key.jwt.store(Some(jwt.clone()));
+                Ok(jwt)
+            }
+            Err(e) => {
+                *key.login_error.lock() = e.text.clone();
+                // 不管登录为什么失败，要发的那个请求肯定没有发出去
+                let e = ApiError::new(ErrKind::NoLogin, format!("登录没成：{}", e.text));
+                *key.login_failed.lock() = Some((self.clock.now_ms(), e.clone()));
+                if self.fresh(key, JWT_MARGIN_MS).is_none() {
+                    key.put_aside(self.clock.now_us(), &e.text);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// 后台保鲜：快到期时提前换，热路径上永远有现成的凭证。
@@ -617,23 +800,30 @@ impl Predict {
         if self.dry {
             return Ok(());
         }
+        let mut failed = None;
+        let aging = |k: &Key| k.jwt.load_full().is_none_or(|j| j.aging(self.clock.now_ms()));
         for key in &self.keys {
-            if self.fresh(key, JWT_REFRESH_MS).is_none() {
+            if aging(key) {
                 let _one = key.login.lock().await;
-                if self.fresh(key, JWT_REFRESH_MS).is_none() {
-                    self.sign_in(key).await?;
+                if aging(key) {
+                    // 一把登不上不耽误别的
+                    if let Err(e) = self.sign_in(key, API_TIMEOUT).await {
+                        failed.get_or_insert(e);
+                    }
                 }
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
+    /// 至少有一把 Key 登录着、能用。
     pub fn signed_in(&self) -> bool {
-        self.dry || self.fresh(&self.keys[0], 0).is_some()
+        let now = self.clock.now_us();
+        self.dry || self.keys.iter().any(|k| k.usable(now) && self.fresh(k, JWT_MARGIN_MS).is_some())
     }
 
     pub fn login_error(&self) -> String {
-        self.keys[0].login_error.lock().clone()
+        self.keys.iter().map(|k| k.login_error()).find(|e| !e.is_empty()).unwrap_or_default()
     }
 
     // --- 市场 -------------------------------------------------------------------------------------------------
@@ -715,7 +905,7 @@ impl Predict {
             let why = if why.is_empty() { "Predict 没有说明原因".into() } else { why };
             let head = if code.is_empty() || why.contains(&code) { String::new() } else { format!("{code}：") };
             let text = clean(&format!("下单被拒绝：{head}{why}"));
-            return Err(ApiError { kind: ErrKind::Refused, status: a.status, code, text, wire: Some(a.trip.wire) });
+            return Err(ApiError { status: a.status, code, wire: Some(a.trip.wire), ..ApiError::new(ErrKind::Refused, text) });
         }
         let data = v.get("data").unwrap_or(&Value::Null);
         let pick = |names: &[&str]| names.iter().find_map(|k| data.get(*k).and_then(scalar)).unwrap_or_default();
@@ -732,12 +922,14 @@ impl Predict {
         if v2 { format!("{{\"ids\":{list}}}") } else { format!("{{\"data\":{{\"ids\":{list}}}}}") }.into()
     }
 
-    /// 撤一批（最多 100 张）。`wait`：等应答多久。
-    pub async fn remove(&self, key: &Arc<Key>, v2: bool, body: Bytes, class: Class, wait: Duration) -> ApiResult<(Removed, Trip)> {
+    /// 撤一批（最多 100 张）。`wait`：等应答多久；`avoid`：重发时要避开的那条连接，0 = 随意。
+    pub async fn remove(&self, key: &Arc<Key>, v2: bool, body: Bytes, wait: Duration, avoid: usize) -> ApiResult<(Removed, Trip)> {
         if self.dry {
             return Ok(self.paper.remove(&body, false));
         }
-        self.remove_at(key, if v2 { "/v2/orders/remove" } else { "/v1/orders/remove" }, body, class, wait, false).await
+        let ask = self.post(key, if v2 { "/v2/orders/remove" } else { "/v1/orders/remove" }, body, Via::Cancel, Class::Urgent, wait);
+        ask.route.avoid.store(avoid, Relaxed);
+        self.removed(ask).await
     }
 
     /// 按订单哈希撤：下单应答丢了、还不知道订单号时用。只要有一张 Predict 不认识，整个请求被拒，所以一次只撤一张。
@@ -747,28 +939,24 @@ impl Predict {
             return Ok(self.paper.remove(body.as_bytes(), true));
         }
         let path = if v2 { "/v2/orders/remove-by-hash" } else { "/v1/orders/remove-by-hash" };
-        self.remove_at(key, path, body.into(), Class::Urgent, wait, true).await
+        let mut ask = self.post(key, path, body, Via::Cancel, Class::Urgent, wait);
+        ask.keep_login = true;
+        self.removed(ask).await
     }
 
-    async fn remove_at(
-        &self,
-        key: &Arc<Key>,
-        path: &str,
-        body: Bytes,
-        class: Class,
-        wait: Duration,
-        keep_login: bool,
-    ) -> ApiResult<(Removed, Trip)> {
-        let mut ask = self.post(key, path, body, Via::Cancel, class, wait);
-        ask.keep_login = keep_login;
-        let a = self.call(ask).await?;
+    async fn removed(&self, ask: Ask<'_>) -> ApiResult<(Removed, Trip)> {
+        let a = self.call(ask).await.inspect_err(|e| {
+            if !e.unprocessed() {
+                self.metrics.add(Count::CancelFailed, 1);
+            }
+        })?;
         self.metrics.record(Stage::CancelAnswer, a.trip.done - a.trip.wire);
         let v: Value = json_of(&a)?;
         if !v.is_object() || v.get("success").and_then(Value::as_bool) == Some(false) {
             let (code, why) = error_words(&a.body);
             let why = [why, code.clone()].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| "Predict 没有说明原因".into());
             let text = clean(&format!("撤单被拒绝：{why}"));
-            return Err(ApiError { kind: ErrKind::Refused, status: a.status, code, text, wire: Some(a.trip.wire) });
+            return Err(ApiError { status: a.status, code, wire: Some(a.trip.wire), ..ApiError::new(ErrKind::Refused, text) });
         }
         let data = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
         let list = |k: &str| data.get(k).and_then(Value::as_array).map_or(vec![], |a| a.iter().filter_map(scalar).collect());
@@ -781,7 +969,7 @@ impl Predict {
             return Ok(self.paper.order(hash));
         }
         let path = format!("{}/{}", if v2 { "/v2/orders" } else { "/v1/orders" }, segment(hash));
-        let key = if via == Via::Cancel { &self.keys[0] } else { self.pick_key(Group::OrderRead) };
+        let key = self.pick_key(Group::OrderRead);
         let mut v: Value = match self.call(self.get(key, path, via, class, true)).await {
             Ok(a) => {
                 self.metrics.record(Stage::OrderRead, a.trip.done - a.trip.wire);
@@ -809,7 +997,7 @@ impl Predict {
         if !after.is_empty() {
             full += &format!("&after={}", segment(after));
         }
-        let mut ask = self.get(&self.keys[0], full, Via::Bulk, class, signed);
+        let mut ask = self.get(self.home(), full, Via::Bulk, class, signed);
         ask.gzip = true;
         ask.wait = Duration::from_secs(20);
         parse_page(&self.call(ask).await?.body)
@@ -860,7 +1048,7 @@ impl Predict {
     /// 新协议持仓的领取授权。
     pub async fn redeem_authorization(&self, positions: &[Vec<String>], amounts: &[Vec<String>]) -> ApiResult<Value> {
         let body = json!({"positionIds": positions, "amounts": amounts}).to_string();
-        let a = self.call(self.post(&self.keys[0], "/v1/gateway/authorize/redeem", body, Via::Bulk, Class::Normal, API_TIMEOUT)).await?;
+        let a = self.call(self.post(self.home(), "/v1/gateway/authorize/redeem", body, Via::Bulk, Class::Normal, API_TIMEOUT)).await?;
         let mut v: Value = json_of(&a)?;
         let data = if v.get("data").is_some_and(Value::is_object) { v["data"].take() } else { v };
         if ["validFrom", "refBlock", "nonce", "signature"].iter().any(|k| data.get(*k).is_none_or(Value::is_null)) {

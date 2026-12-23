@@ -14,12 +14,16 @@ use serde::Serialize;
 
 use super::{answered, Late, Sweeps, ANSWER};
 use crate::engine::Engine;
-use crate::metrics::Stage;
-use crate::network::api::{ApiError, ErrKind, Predict, Removed, REMOVE_MAX};
+use crate::metrics::{Count, Stage};
+use crate::network::api::{ApiError, ErrKind, Key, Predict, Removed, REMOVE_MAX};
 use crate::network::conn::Trip;
-use crate::network::pacer::{Class, Group};
+use crate::network::pacer::Group;
 
 const TRIES: u8 = 3;
+/// 整批没发出去、断线、5xx：马上换一条连接再发，最多补发这么多次。
+const RESENDS: u8 = 2;
+/// 失败来得比这慢的不马上补发：等应答的时候，撤单循环已经另外催过了。
+const QUICK: Duration = Duration::from_millis(1_500);
 const RETRY: Duration = Duration::from_secs(1);
 /// 小于这么多的批超时了不再拆。
 const SPLIT_MIN: usize = 20;
@@ -31,6 +35,10 @@ pub struct Batch {
     /// 提前拼好的请求正文。
     pub body: Option<Bytes>,
     tries: u8,
+    /// 马上补发过几次。
+    again: u8,
+    /// 上次走的连接：补发时换一条。
+    avoid: usize,
     /// 从哪一批拆出来的。
     family: Option<usize>,
 }
@@ -79,6 +87,10 @@ pub struct Outcome {
     pub requests: u32,
     pub limited: u32,
     pub halt: Halt,
+    /// 有整批被拒的（不是没有应答）：里面可能有一张撤不掉，要一张一张试。
+    pub refused: bool,
+    /// 停在 [`Halt::Access`] 时，是对方明确答复的（不是登录没成）。
+    pub denied: bool,
     pub took: Duration,
 }
 
@@ -92,6 +104,8 @@ impl Outcome {
         self.errors.extend(o.errors);
         self.requests += o.requests;
         self.limited += o.limited;
+        self.refused |= o.refused;
+        self.denied |= o.denied;
         self.took = self.took.max(o.took);
         if self.halt == Halt::None {
             self.halt = o.halt;
@@ -156,7 +170,7 @@ pub async fn sweep(eng: &Arc<Engine>, v2: bool, batches: Vec<Batch>, how: How) -
     loop {
         run.check_time();
         while run.out.halt == Halt::None && flying.len() < run.allowed && run.hold.is_none_or(|t| Instant::now() >= t) {
-            if let Some(cool) = run.eng.api.pick_key(Group::Cancel).budget.cooling(Group::Cancel) {
+            if let Some(cool) = eng.api.pick_key(Group::Cancel).budget.cooling(Group::Cancel) {
                 run.out.limited += 1;
                 if !how.patient {
                     run.halt(Halt::Limited, cool.to_string());
@@ -177,17 +191,17 @@ pub async fn sweep(eng: &Arc<Engine>, v2: bool, batches: Vec<Batch>, how: How) -
                     let until = how.deadline.map_or(until, |d| until.min(d));
                     tokio::select! {
                         _ = tokio::time::sleep_until(until.into()) => {}
-                        _ = eng.stopped() => run.halt(Halt::Deadline, "程序正在停止".into()),
+                        _ = eng.until_finished() => run.halt(Halt::Deadline, "程序正在停止".into()),
                     }
                     continue;
                 }
                 None => break,
             }
         }
-        if let Some((batch, result)) = flying.next().await {
+        if let Some(Sent { batch, key, took, result }) = flying.next().await {
             match result {
                 Ok((said, trip)) => run.answered(batch, said, trip),
-                Err(e) => run.failed(batch, e),
+                Err(e) => run.failed(batch, &key, took, e),
             }
             eng.sweeps.progress(&run.out);
         }
@@ -201,16 +215,24 @@ pub async fn sweep(eng: &Arc<Engine>, v2: bool, batches: Vec<Batch>, how: How) -
     out
 }
 
-async fn send(eng: &Arc<Engine>, v2: bool, batch: Batch, how: How) -> (Batch, Result<(Removed, Trip), ApiError>) {
+struct Sent {
+    batch: Batch,
+    key: Arc<Key>,
+    took: Duration,
+    result: Result<(Removed, Trip), ApiError>,
+}
+
+async fn send(eng: &Arc<Engine>, v2: bool, batch: Batch, how: How) -> Sent {
     let body = batch.body.clone().unwrap_or_else(|| Predict::remove_body(v2, &batch.ids));
-    let key = eng.api.pick_key(Group::Cancel);
-    let result = eng.api.remove(key, v2, body, Class::Urgent, how.answer).await;
-    (batch, result)
+    let key = eng.api.pick_key(Group::Cancel).clone();
+    let began = Instant::now();
+    let result = eng.api.remove(&key, v2, body, how.answer, batch.avoid).await;
+    Sent { batch, key, took: began.elapsed(), result }
 }
 
 impl Run<'_> {
     fn check_time(&mut self) {
-        if self.out.halt == Halt::None && (self.how.deadline.is_some_and(|d| Instant::now() >= d) || self.eng.stopping()) {
+        if self.out.halt == Halt::None && (self.how.deadline.is_some_and(|d| Instant::now() >= d) || self.eng.finished()) {
             self.out.halt = Halt::Deadline;
         }
     }
@@ -284,7 +306,7 @@ impl Run<'_> {
         }
     }
 
-    fn failed(&mut self, batch: Batch, e: ApiError) {
+    fn failed(&mut self, mut batch: Batch, key: &Arc<Key>, took: Duration, e: ApiError) {
         self.eng.sweeps.note_wire(self.eng, batch.ids.iter(), self.how.planned, e.wire);
         self.note(e.text.clone());
         match e.kind {
@@ -296,12 +318,30 @@ impl Run<'_> {
                 }
                 self.front.push_front(batch); // 没被处理：不算一次尝试
             }
-            ErrKind::Access | ErrKind::Missing => {
+            ErrKind::Access | ErrKind::Missing | ErrKind::NoLogin => {
                 self.front.push_front(batch);
-                self.out.halt = Halt::Access;
+                if e.kind != ErrKind::Missing && self.eng.api.keys().len() > 1 {
+                    key.put_aside(self.eng.clock.now_us(), &e.text);
+                }
+                // 还有别的 Key 能用：马上换一把再发，不等下一轮
+                if Arc::ptr_eq(self.eng.api.pick_key(Group::Cancel), key) {
+                    self.out.halt = Halt::Access;
+                    // 对方明确答复的，也可能是其中一张它不认识：多来几次就一张一张撤
+                    self.out.denied |= e.status > 0;
+                }
             }
             kind => {
                 let refused = kind == ErrKind::Refused;
+                self.out.refused |= refused;
+                if !refused {
+                    batch.avoid = e.spot;
+                    if !self.how.patient && batch.again < RESENDS && took < QUICK {
+                        // 不散成一张一张：几百张各发一次又慢又费额度
+                        batch.again += 1;
+                        self.front.push_front(batch);
+                        return;
+                    }
+                }
                 if let Some(f) = batch.family.filter(|_| refused).and_then(|i| self.families.get_mut(i)) {
                     f.refused += 1;
                     if f.refused >= 2 {
@@ -367,6 +407,14 @@ impl Sweeps {
             let old = eng.now() - 3_600_000;
             late.retain(|_, l| l.planned > old);
         }
+    }
+
+    /// 到签名到期都没撤掉的：每张只算一次。返回这次新增几张。
+    pub(super) fn note_missed(&self, eng: &Engine, ids: &[String]) -> usize {
+        let mut late = self.late.lock();
+        let n = ids.iter().filter(|id| late.remove(*id).is_some()).count();
+        eng.metrics.add(Count::CancelMissed, n as u64);
+        n
     }
 
     /// 一批确认离开盘口。

@@ -27,7 +27,7 @@ use crate::util::time::DAY_MS;
 const SETTLE_LOOK_MS: i64 = 60_000;
 const ARCHIVE_AFTER_MS: i64 = 2 * DAY_MS;
 const ARCHIVE_EVERY_MS: i64 = 3_600_000;
-const ARCHIVE_BATCH: usize = 2_000;
+const ARCHIVE_BATCH: usize = 200;
 /// 归档明细保留多久。
 const PURGE_AFTER_MS: i64 = 30 * DAY_MS;
 
@@ -255,10 +255,7 @@ pub async fn housekeeping(eng: Arc<Engine>) {
 }
 
 fn check_stuck(eng: &Engine, now: i64) {
-    let stuck: Vec<_> = {
-        let st = eng.lock();
-        st.book.working().filter(|(_, p)| p.stuck(now)).map(|x| x.1.clone()).collect()
-    };
+    let stuck = eng.pick_working(|_, _, p| p.stuck(now).then(|| p.clone()));
     for p in stuck.iter().take(3) {
         let states = p.legs().map(|(s, l)| format!("{} {}", s.word(), l.state.word())).collect::<Vec<_>>().join("、");
         let more = if stuck.len() > 3 { format!("（另有 {} 场同样没结清）", stuck.len() - 3) } else { String::new() };
@@ -272,29 +269,24 @@ fn check_stuck(eng: &Engine, now: i64) {
 
 /// 两天前结清、没成交的记录移出工作表。
 pub async fn archive(eng: &Arc<Engine>, now: i64) {
-    loop {
+    let old = eng.pick_all(|_, id, p| p.archivable(now - ARCHIVE_AFTER_MS).then_some(id));
+    for part in old.chunks(ARCHIVE_BATCH) {
         let rows: Vec<_> = {
             let mut st = eng.lock();
-            let old: Vec<Rid> =
-                st.book.iter().filter(|(_, p)| p.archivable(now - ARCHIVE_AFTER_MS)).map(|x| x.0).take(ARCHIVE_BATCH).collect();
-            old.iter()
+            part.iter()
                 .filter_map(|id| {
+                    st.book.get(*id).filter(|p| p.archivable(now - ARCHIVE_AFTER_MS))?;
                     st.kept.remove(id);
                     st.asking.remove(id);
                     st.book.remove(*id, false)
                 })
                 .collect()
         };
-        let n = rows.len();
-        if n == 0 {
-            return;
-        }
         eng.store.archive(rows);
         let _ = eng.store.flush().await;
-        tracing::info!("归档 {n} 条两天前结清、没有成交的记录");
-        if n < ARCHIVE_BATCH {
-            return;
-        }
+    }
+    if !old.is_empty() {
+        tracing::info!("归档 {} 条两天前结清、没有成交的记录", old.len());
     }
 }
 

@@ -37,6 +37,10 @@ const CUT_EPISODE_US: i64 = 90_000_000;
 const MINUTE_US: i64 = 60_000_000;
 /// 官方每秒下单上限（应答里没写时按文档的 40 次）。
 const BURST_PER_SECOND: i64 = 40;
+/// 官方每分钟 Trading 上限，应答里从没写过限额时按它算。
+const OFFICIAL_TRADING: i64 = 500;
+/// 一次最多睡这么久就重新看一遍：额度、冷却、别人让出来的次数随时会变。
+const LOOK_AGAIN_US: i64 = 150_000;
 
 /// 请求的种类：决定算在哪一类额度里。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Serialize)]
@@ -166,6 +170,16 @@ impl Bucket {
         self.at_us = now;
     }
 
+    /// 刚才那次其实没有发出去：退回来。
+    fn undo(&mut self, at: i64) {
+        for q in [&mut self.sent, &mut self.posts] {
+            if let Some(i) = q.iter().rposition(|t| *t == at) {
+                q.remove(i);
+            }
+        }
+        self.tokens = (self.tokens + 1.0).min(BURST);
+    }
+
     /// 不看有没有令牌先扣一个，最多欠 `debt` 个。
     fn spend(&mut self, debt: f64) {
         self.tokens = (self.tokens - 1.0).max(-debt);
@@ -232,6 +246,13 @@ enum Which {
     Trade,
     Read,
     Orders,
+}
+
+/// 拿到的一次额度。
+#[derive(Clone, Copy, Debug)]
+pub struct Turn {
+    pub waited: Duration,
+    at: i64,
 }
 
 /// 冷却中：多少秒后再试。
@@ -355,14 +376,16 @@ impl Budget {
         let get = |a: &AtomicI64| a.load(Ordering::Relaxed);
         let until = if group == Group::Cancel {
             get(&self.cancel_until)
+        } else if group == Group::Auth {
+            return None; // 撤单可能正等着新的登录凭证
         } else {
             get(&self.trade_until).max(get(&self.read_until)).max(get(&self.orders_until))
         };
         (until > now).then(|| Cooling((until - now) as f64 / 1e6))
     }
 
-    /// 等到可以发一个请求。返回等了多久。
-    pub async fn take(&self, group: Group, class: Class) -> Result<Duration, Cooling> {
+    /// 等到可以发一个请求。最后没有发出去的，要用 [`Budget::refund`] 退掉。
+    pub async fn take(&self, group: Group, class: Class) -> Result<Turn, Cooling> {
         if let Some(c) = self.cooling(group) {
             return Err(c);
         }
@@ -371,16 +394,19 @@ impl Budget {
         // 同一个额度、同样急的排一条队，先来先走；不急的不挡急的
         let line = &self.lines[w as usize * 4 + class as usize];
         let fresh = class == Class::Fresh && w == Which::Trade;
-        if fresh {
+        // 中途不等了也会减回去：否则别的请求会一直给它让路
+        let _waiting = fresh.then(|| {
             self.fresh_waiting.fetch_add(1, Ordering::Relaxed);
-        }
+            crate::engine::finally(|| {
+                self.fresh_waiting.fetch_sub(1, Ordering::Relaxed);
+            })
+        });
         let done = async {
             let _queue = line.lock().await;
             loop {
-                let wait = self.try_take(w, group, class);
-                match wait {
-                    None => return Ok(()),
-                    Some(us) => self.clock.sleep(Duration::from_micros(us.max(200) as u64)).await,
+                match self.try_take(w, group, class) {
+                    Ok(at) => return Ok(at),
+                    Err(us) => self.clock.sleep(Duration::from_micros(us.clamp(200, LOOK_AGAIN_US) as u64)).await,
                 }
                 if let Some(c) = self.cooling(group) {
                     return Err(c);
@@ -388,10 +414,8 @@ impl Budget {
             }
         }
         .await;
-        if fresh {
-            self.fresh_waiting.fetch_sub(1, Ordering::Relaxed);
-        }
-        done?;
+        drop(_waiting);
+        let at = done?;
         let waited = self.clock.now_us() - entered;
         if waited > 500 {
             let mut b = self.bucket(w).lock();
@@ -401,11 +425,22 @@ impl Budget {
                 b.waits.pop_front();
             }
         }
-        Ok(Duration::from_micros(waited.max(0) as u64))
+        Ok(Turn { waited: Duration::from_micros(waited.max(0) as u64), at })
     }
 
-    /// 拿得到就扣一次并返回 None；否则返回还要等的微秒数。
-    fn try_take(&self, w: Which, group: Group, class: Class) -> Option<i64> {
+    /// 同一个请求换一条连接再发一份：对方也算一次，记下来，不等。
+    pub fn also(&self, group: Group) {
+        let post = matches!(group, Group::Place | Group::Cancel);
+        self.bucket(self.which(group)).lock().go(self.clock.now_us(), post);
+    }
+
+    /// 拿到了额度、最后却没有发出去（闸门拦下、连不上）：退回去，免得断网几秒就以为这一分钟的次数用完了。
+    pub fn refund(&self, group: Group, turn: &Turn) {
+        self.bucket(self.which(group)).lock().undo(turn.at);
+    }
+
+    /// 拿得到就扣一次，返回扣的时刻；否则返回还要等的微秒数。
+    fn try_take(&self, w: Which, group: Group, class: Class) -> Result<i64, i64> {
         let now = self.clock.now_us();
         let reserve = self.reserve.load(Ordering::Relaxed) as i64;
         let others_fresh = class != Class::Urgent && class != Class::Fresh && self.fresh_waiting.load(Ordering::Relaxed) > 0;
@@ -416,32 +451,46 @@ impl Budget {
         // 每秒上限：快到撤单时间时，下单最多用七成
         let share = if group == Group::Place && self.cancel_soon.load(Ordering::Relaxed) { 14 } else { 19 };
         if post && b.posts(now) >= per_second * share / 20 {
-            return Some(15_000);
+            return Err(15_000);
         }
         if w == Which::Trade {
-            if let (Some(left), Some((limit, _, reset, _))) = (b.left(now), b.window) {
-                if class == Class::Urgent {
-                    // 撤单：窗口里还有次数就立刻走，不看令牌；真用完了等重置（发出去也只会被拒）
-                    if left > 0 || now >= reset {
+            match (b.left(now), b.window) {
+                (Some(left), Some((limit, _, reset, _))) => {
+                    if group == Group::Cancel {
+                        // 撤单：窗口里还有次数就立刻走，不看令牌；真用完了等重置（发出去也只会被拒）
+                        if left > 0 || now >= reset {
+                            b.spend(BURST);
+                            b.go(now, post);
+                            return Ok(now);
+                        }
+                        return Err((reset - now + 20_000).min(MINUTE_US));
+                    }
+                    // 官方窗口快用完：不是撤单的停到重置，再急也不能动给撤单留的那一份
+                    let margin = reserve + limit / 50;
+                    if left <= margin && now < reset {
+                        return Err((reset - now + 50_000).min(MINUTE_US));
+                    }
+                }
+                _ => {
+                    // 应答里从没写过限额：按官方文档的数字守，撤单同样不看令牌、别的同样留出预留
+                    let used = b.since(now - MINUTE_US) as i64;
+                    if group == Group::Cancel && used < OFFICIAL_TRADING - 5 {
                         b.spend(BURST);
                         b.go(now, post);
-                        return None;
+                        return Ok(now);
                     }
-                    return Some((reset - now + 20_000).min(MINUTE_US));
-                }
-                // 官方窗口快用完：非撤单的停到重置
-                let margin = reserve + limit / 50;
-                if left <= margin && now < reset {
-                    return Some((reset - now + 50_000).min(MINUTE_US));
+                    if group != Group::Cancel && used >= OFFICIAL_TRADING - reserve - OFFICIAL_TRADING / 50 {
+                        return Err(LOOK_AGAIN_US);
+                    }
                 }
             }
         }
         if b.per_min <= 0.0 {
             b.go(now, post); // 不限速：只守官方窗口和给撤单的预留
-            return None;
+            return Ok(now);
         }
         if w == Which::Trade && others_fresh {
-            return Some(20_000);
+            return Err(20_000);
         }
         let need = match class {
             Class::Urgent => 1.0 - BURST,
@@ -452,7 +501,7 @@ impl Budget {
                 if b.left(now).is_some_and(|left| left > keep + limit / 5) {
                     b.spend(BURST / 2.0);
                     b.go(now, post);
-                    return None;
+                    return Ok(now);
                 }
                 -2.0
             }
@@ -462,9 +511,9 @@ impl Budget {
         if b.tokens >= need - 1e-9 {
             b.tokens -= 1.0;
             b.go(now, post);
-            return None;
+            return Ok(now);
         }
-        Some(((need - b.tokens) * MINUTE_US as f64 / b.per_min) as i64 + 1)
+        Err(((need - b.tokens) * MINUTE_US as f64 / b.per_min) as i64 + 1)
     }
 
     /// 下单、撤单合计的每秒上限。
@@ -474,8 +523,13 @@ impl Budget {
         (n / s.max(1)).max(2)
     }
 
-    /// 读应答里的限额；429 时进入冷却并降速。
     pub fn note_answer(&self, group: Group, status: u16, headers: &HeaderMap) {
+        self.note_answer_to(group, status, headers, self.clock.now_us());
+    }
+
+    /// 读应答里的限额；429 时进入冷却并降速。`sent`：这个请求是什么时候发出的——对方算剩余次数时，
+    /// 在它之后才发的都还没算进去，要自己扣掉。
+    pub fn note_answer_to(&self, group: Group, status: u16, headers: &HeaderMap, sent: i64) {
         let now = self.clock.now_us();
         let w = self.which(group);
         if let Some(f) = Figures::read(headers) {
@@ -483,7 +537,7 @@ impl Budget {
             said[group as usize] = Said { at: now, minute: f.minute, burst: f.burst };
             drop(said);
             if let Some((limit, remaining, reset)) = f.window {
-                self.bucket(w).lock().window = Some((limit, remaining, now + reset * 1_000_000, now));
+                self.bucket(w).lock().window = Some((limit, remaining, now + reset * 1_000_000, sent.min(now)));
             }
             self.repace();
         }
@@ -492,13 +546,28 @@ impl Budget {
         }
         self.refusals.fetch_add(1, Ordering::Relaxed);
         let after = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<i64>().ok());
-        let wait = after("retry-after").or_else(|| Figures::read(headers).and_then(|f| f.window).map(|w| w.2)).unwrap_or(0);
-        let until = now + (wait.clamp(0, 120) * 1_000_000).max(BACKOFF_US);
+        let window = Figures::read(headers).and_then(|f| f.window);
+        let wait = after("retry-after").or(window.map(|w| w.2)).unwrap_or(0);
         let cell = match (group, w) {
             (Group::OrderRead | Group::Book, _) => &self.orders_until,
             (_, Which::Trade) => &self.trade_until,
             _ => &self.read_until,
         };
+        if after("retry-after").is_none() && window.is_some_and(|w| w.1 > 0) {
+            // 这一分钟明明还有剩余：碰到的是每秒上限。歇一秒就好，不用停二十秒，也不降速
+            cell.fetch_max(now + CANCEL_BACKOFF_US, Ordering::Relaxed);
+            if matches!(group, Group::Place | Group::Cancel) {
+                self.cancel_until.fetch_max(now + CANCEL_BACKOFF_US, Ordering::Relaxed);
+            }
+            let mut b = self.bucket(w).lock();
+            let count = b.since(now - MINUTE_US);
+            b.refused.push_back((now, count));
+            while b.refused.len() > 200 {
+                b.refused.pop_front();
+            }
+            return;
+        }
+        let until = now + (wait.clamp(0, 120) * 1_000_000).max(BACKOFF_US);
         cell.fetch_max(until, Ordering::Relaxed);
         if matches!(group, Group::Place | Group::Cancel) {
             // 分钟窗口用完的等到重置；没用完的是碰到了每秒上限，或者对方没说：很快再试
@@ -583,6 +652,13 @@ impl Budget {
             self.orders.lock().per_min = orders.floor();
         }
         self.orders_apart.store(apart, Ordering::Relaxed);
+    }
+
+    /// 这一分钟用掉的比例（千分之）：几把 Key 里越小越闲。
+    pub fn load(&self, group: Group) -> i64 {
+        let now = self.clock.now_us();
+        let b = self.bucket(if group.trading() { Which::Trade } else { Which::Read }).lock();
+        (b.since(now - MINUTE_US) as f64 / b.per_min.max(1.0) * 1000.0) as i64
     }
 
     /// 每分钟节拍：（下单撤单, 读取）。
@@ -796,14 +872,64 @@ mod tests {
         // 速率设成 0（不限速）：窗口剩余到了给撤单的预留，别的请求全停，撤单照走
         let b = Budget::new(Clock::simulated(1_000_000, 1.0), Limits { base: 0, auto: false, ..limits() });
         b.set_cancel_reserve(55, false);
-        assert_eq!(b.try_take(Which::Trade, Group::OrderRead, Class::Low), None);
+        assert!(b.try_take(Which::Trade, Group::OrderRead, Class::Low).is_ok());
         b.note_answer(Group::OrderRead, 200, &window(500, 66, 30));
-        assert_eq!(b.try_take(Which::Trade, Group::OrderRead, Class::Low), None);
-        for (g, c) in [(Group::OrderRead, Class::Low), (Group::OrderRead, Class::Normal), (Group::Place, Class::Fresh)] {
-            assert!(b.try_take(Which::Trade, g, c).is_some_and(|us| us > 20_000_000), "停到窗口重置");
+        assert!(b.try_take(Which::Trade, Group::OrderRead, Class::Low).is_ok());
+        for (g, c) in [(Group::OrderRead, Class::Low), (Group::OrderRead, Class::Urgent), (Group::Place, Class::Fresh)] {
+            assert!(b.try_take(Which::Trade, g, c).is_err_and(|us| us > 20_000_000), "停到窗口重置");
         }
-        let gone = (0..200).take_while(|_| b.try_take(Which::Trade, Group::Cancel, Class::Urgent).is_none()).count();
+        let gone = (0..200).take_while(|_| b.try_take(Which::Trade, Group::Cancel, Class::Urgent).is_ok()).count();
         assert!((30..=65).contains(&gone), "撤单把剩下的用完才停：{gone}");
+    }
+
+    #[test]
+    fn what_never_left_is_given_back() {
+        // 断网时每次都没发出去：网络一恢复，撤单马上能走，不会以为这一分钟的次数用完了
+        let b = Budget::new(Clock::simulated(1_000_000, 1_000.0), limits());
+        b.note_answer(Group::Cancel, 200, &window(500, 20, 55));
+        for _ in 0..100 {
+            let at = loop {
+                match b.try_take(Which::Trade, Group::Cancel, Class::Urgent) {
+                    Ok(at) => break at,
+                    Err(us) => std::thread::sleep(Duration::from_micros(us as u64 / 1_000 + 1)),
+                }
+            };
+            b.refund(Group::Cancel, &Turn { waited: Duration::ZERO, at });
+        }
+        assert_eq!(b.trade.lock().left(b.clock.now_us()), Some(20));
+    }
+
+    #[test]
+    fn without_any_figures_the_official_ones_hold() {
+        // 应答里从没写过限额：撤单不排令牌，别的请求也不吃掉给撤单留的
+        let b = Budget::new(Clock::simulated(1_000_000, 1_000.0), Limits { base: 0, ..limits() });
+        b.set_cancel_reserve(100, false);
+        let go = |g: Group, c: Class| {
+            let mut n = 0;
+            for _ in 0..3_000 {
+                match b.try_take(Which::Trade, g, c) {
+                    Ok(_) => n += 1,
+                    Err(LOOK_AGAIN_US) => break,
+                    Err(us) => std::thread::sleep(Duration::from_micros(us as u64 / 1_000 + 1)),
+                }
+            }
+            n
+        };
+        let read = go(Group::OrderRead, Class::Normal);
+        assert!((380..=391).contains(&read), "{read}");
+        assert!((0..30).all(|_| b.try_take(Which::Trade, Group::Cancel, Class::Urgent).is_ok()), "撤单照走");
+    }
+
+    #[test]
+    fn requests_still_on_their_way_are_counted() {
+        // 对方慢了几秒才回：它写的剩余次数没算后面已经发出的
+        let b = Budget::new(Clock::simulated(1_000_000, 1.0), Limits { base: 0, ..limits() });
+        let first = b.try_take(Which::Trade, Group::OrderRead, Class::Normal).unwrap();
+        for _ in 0..30 {
+            b.try_take(Which::Trade, Group::OrderRead, Class::Normal).unwrap();
+        }
+        b.note_answer_to(Group::OrderRead, 200, &window(500, 400, 30), first);
+        assert_eq!(b.trade.lock().left(b.clock.now_us()), Some(370));
     }
 
     #[test]
@@ -815,10 +941,14 @@ mod tests {
         b.note_answer(Group::Cancel, 429, &window(500, 0, 3));
         assert!((2.5..3.2).contains(&secs(&b, Group::Cancel)), "{}", secs(&b, Group::Cancel));
         assert!(secs(&b, Group::Place) > 19.0);
-        // 窗口还有剩余：碰到的是每秒上限，一秒后再发
+        // 窗口还有剩余：碰到的是每秒上限，一秒后再发，也不降速
         let b = new();
         b.note_answer(Group::Place, 429, &window(500, 300, 40));
         assert!((0.5..1.1).contains(&secs(&b, Group::Cancel)));
+        assert!((0.5..1.1).contains(&secs(&b, Group::Place)));
+        assert_eq!(b.trade.lock().cut, 1.0);
+        // 别的请求在冷却，登录照样能走
+        assert!(b.cooling(Group::Auth).is_none());
         // 没有任何说明：也是一秒
         let b = new();
         b.note_answer(Group::Cancel, 429, &HeaderMap::new());
@@ -936,7 +1066,7 @@ mod tests {
         assert!(took < 5.0, "58 张第一档用了 {took:.1} 秒");
         // 积压在跑的时候，撤单马上能走
         for _ in 0..8 {
-            let waited = b.take(Group::Cancel, Class::Urgent).await.unwrap();
+            let waited = b.take(Group::Cancel, Class::Urgent).await.unwrap().waited;
             assert!(waited < Duration::from_millis(100), "{waited:?}");
             assert!(hit(Group::Cancel));
         }

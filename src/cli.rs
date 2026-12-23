@@ -19,7 +19,8 @@ use crate::order::pair::{LegState, Pair, Phase};
 use crate::signing::contracts::Venue;
 use crate::signing::order::salt;
 use crate::signing::Wallet;
-use crate::storage::backup::{backup, list, verify};
+use crate::risk::Pause;
+use crate::storage::backup::{backup, list, stem_of, verify};
 use crate::storage::lock::{lock_path, InstanceLock};
 use crate::storage::Store;
 use crate::util::clock::Clock;
@@ -30,20 +31,34 @@ type Done = Result<(), String>;
 
 pub const USAGE: &str = "用法：predict-preopen [--env 文件] <命令>\n\
   run                       启动（默认）\n\
-  check                     自检：配置、登录、余额、授权、挂单（只读）\n\
+  check [--account]         自检。模拟运行时不登录；--account 连真实账户核对余额、授权、挂单（只读）\n\
   settings                  列出全部能在控制台改的设置和现在的值\n\
   hash-password             生成控制台口令的哈希（从标准输入读口令）\n\
   handover-check            核对账户上的挂单和账本，找出旧机器人留下的单（只读）\n\
-  migrate <旧账本> [旧状态库]  把旧机器人的预挂账本（和控制台保存的设置）复制过来；旧库只读\n\
+  migrate <旧账本> [旧状态库] [--rehearse]  把旧机器人的预挂账本（和控制台保存的设置）复制过来；旧库只读\n\
   check-config              只检查配置能不能读通（不联网）\n\
   ledger-path               现在用的账本文件\n\
   next-cancel               离下一次到点撤单还有几秒，没有挂单时输出 -1\n\
   backup [标记]             备份账本\n\
   backups                   列出已有的备份\n\
   verify <文件>             检查一份账本或备份是否完整\n\
-  restore <备份文件>        用备份换掉账本（程序必须已停止；现有账本先另存一份）\n\
+  restore <备份文件>        用备份换掉账本（程序必须已停止；现有账本先另存一份；恢复后是暂停状态）\n\
   approve <standard|yield|predict>  人工确认后给交易所授权（会发链上交易、花 gas）\n\
   version                   版本号";
+
+/// 等号后面的值：带引号的取引号里面的；没带引号的，空白加 `#` 起是注释。
+fn value_of(v: &str) -> &str {
+    if let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        if let Some(end) = v[1..].find(q) {
+            let rest = v[end + 2..].trim_start();
+            if rest.is_empty() || rest.starts_with('#') {
+                return &v[1..=end];
+            }
+        }
+    }
+    let end = [" #", "\t#"].iter().filter_map(|m| v.find(m)).min().unwrap_or(v.len());
+    v[..end].trim_end()
+}
 
 /// `KEY=值` 一行一个；`#` 开头是注释，值可以带引号。
 pub fn read_env_file(path: &Path) -> Result<Env, String> {
@@ -55,9 +70,7 @@ pub fn read_env_file(path: &Path) -> Result<Env, String> {
             continue;
         }
         let (k, v) = line.split_once('=').ok_or_else(|| format!("{} 第 {} 行不是“名字=值”", path.display(), i + 1))?;
-        let (k, v) = (k.trim().trim_start_matches("export ").trim(), v.trim());
-        let quoted = v.len() >= 2 && (v.starts_with('"') && v.ends_with('"') || v.starts_with('\'') && v.ends_with('\''));
-        env.insert(k.to_string(), if quoted { v[1..v.len() - 1].to_string() } else { v.to_string() });
+        env.insert(k.trim().trim_start_matches("export ").trim().to_string(), value_of(v.trim()).to_string());
     }
     Ok(env)
 }
@@ -128,7 +141,7 @@ fn link(config: Config, rt: &tokio::runtime::Handle) -> Result<Link, String> {
     let wallet = Arc::new(wallet);
     let metrics = Arc::new(Metrics::default());
     let api = Predict::new(&config.api_base, &config.secrets.api_keys, wallet.clone(), false, limits_of(&config), config.orders_page, Clock::system(), metrics.clone(), rt, rt)?;
-    let chain = Chain::new(Http::new(rt), config.secrets.rpc_urls.clone(), wallet.clone(), false, metrics);
+    let chain = Chain::new(Http::new(rt), config.secrets.rpc_urls.clone(), wallet.clone(), config.dry_run, metrics);
     Ok(Link { config, wallet, api, chain })
 }
 
@@ -136,7 +149,8 @@ fn line(ok: bool, name: &str, text: impl std::fmt::Display) {
     println!("{} {name}：{text}", if ok { "✅" } else { "❌" });
 }
 
-pub fn check(env: &Env) -> Done {
+/// 自检。模拟运行时不登录、不碰真实账户；`account` = 明确要求连真实账户核对一遍（只登录和读，不下单）。
+pub fn check(env: &Env, account: bool) -> Done {
     let c = effective(env);
     line(c.safe.is_empty(), "配置", if c.safe.is_empty() { "全部变量读通".to_string() } else { format!("安全模式\n{}", c.safe) });
     warn_unknown(env);
@@ -149,8 +163,16 @@ pub fn check(env: &Env) -> Done {
         }
         Err(_) => println!("   账本还没有建（第一次启动时创建）"),
     }
+    if let Some(why) = c.closed() {
+        line(false, "钱包", format!("{why}。真实环境下账户打不开：不会挂单，账本里挂着的单也撤不了"));
+        return Ok(());
+    }
     if c.secrets.private_key.is_none() {
-        line(c.dry_run, "钱包", "没有配置私钥（模拟运行不需要）");
+        line(true, "钱包", "没有配置私钥（模拟运行不需要）");
+        return Ok(());
+    }
+    if c.dry_run && !account {
+        line(true, "钱包", "已配置私钥。现在是模拟运行，没有登录真实账户；要核对账户、余额、授权，运行 predict-preopen check --account");
         return Ok(());
     }
     let rt = runtime()?;
@@ -197,6 +219,10 @@ fn warn_unknown(env: &Env) {
     if !odd.is_empty() {
         println!("⚠️ 没有这些变量，写了也不起作用：{}", odd.join("、"));
     }
+    let odd = crate::config::names::odd_switches(env);
+    if !odd.is_empty() {
+        println!("⚠️ 这些开关的值看不懂（要写 on 或 off）：{}", odd.join("、"));
+    }
 }
 
 /// 只读配置，不联网、不写任何文件（升级前用）。
@@ -204,6 +230,9 @@ pub fn check_config(env: &Env) -> Done {
     let c = effective(env);
     if !c.safe.is_empty() {
         return Err(format!("配置有问题，启动后会进入安全模式（不下单）：\n{}", c.safe));
+    }
+    if let Some(why) = c.closed() {
+        return Err(format!("真实环境（DRY_RUN=false）但账户打不开：{why}"));
     }
     println!("配置读通：{}，预挂开关 {}", if c.dry_run { "模拟运行" } else { "真实环境" }, if c.preopen.enabled { "开" } else { "关" });
     warn_unknown(env);
@@ -231,14 +260,38 @@ pub fn settings(env: &Env) -> Done {
     Ok(())
 }
 
-pub fn hash_password() -> Done {
-    if std::io::stdin().is_terminal() {
-        eprint!("输入控制台口令（至少 10 个字符，会显示在屏幕上）：");
+/// 从终端读一行，不显示出来。不是终端时（管道）直接读。
+fn read_hidden(ask: &str) -> Result<String, String> {
+    use std::os::fd::AsRawFd;
+    let input = std::io::stdin();
+    let fd = input.as_raw_fd();
+    // SAFETY: 只对标准输入的描述符读写终端属性，结构体在栈上，用完恢复原样。
+    let old = unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        (libc::tcgetattr(fd, &mut t) == 0).then_some(t)
+    };
+    if let Some(mut t) = old {
+        eprint!("{ask}");
         let _ = std::io::stderr().flush();
+        t.c_lflag &= !libc::ECHO;
+        unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &t) };
     }
     let mut text = String::new();
-    std::io::stdin().lock().read_line(&mut text).map_err(|e| e.to_string())?;
-    println!("WEB_PASSWORD_HASH={}", crate::web::auth::hash_password(text.trim_end_matches(['\r', '\n']))?);
+    let read = input.lock().read_line(&mut text);
+    if let Some(t) = old {
+        unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &t) };
+        eprintln!();
+    }
+    read.map_err(|e| e.to_string())?;
+    Ok(text.trim_end_matches(['\r', '\n']).to_string())
+}
+
+pub fn hash_password() -> Done {
+    let text = read_hidden("输入控制台口令（至少 10 个字符，输入时不显示）：")?;
+    if std::io::stdin().is_terminal() && read_hidden("再输一遍：")? != text {
+        return Err("两次输入的不一样".into());
+    }
+    println!("WEB_PASSWORD_HASH={}", crate::web::auth::hash_password(&text)?);
     eprintln!("把上面整行写进配置文件，重启后生效。");
     Ok(())
 }
@@ -287,14 +340,53 @@ pub fn handover_check(env: &Env) -> Done {
     Ok(())
 }
 
-/// 用完就删的临时目录。
+/// 用完就删的临时目录：名字猜不到，只有自己进得去。
+///
+/// 用 root 运行迁移、恢复时，要读别的账户的文件，写的却是服务账户的目录。服务账户能在自己的目录里放符号链接，
+/// 所以 root 只做一件事：把源文件复制到这里；然后永久换成服务账户的身份，再去碰它的目录。
 struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(near: &Path) -> Result<Scratch, String> {
-        let dir = near.join(format!(".migrate-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{} 建不了：{e}", dir.display()))?;
-        Ok(Scratch(dir))
+    fn new() -> Result<Scratch, String> {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut name = std::env::temp_dir().join("preopen-XXXXXX").as_os_str().as_bytes().to_vec();
+        name.push(0);
+        // SAFETY: 以 0 结尾的可写缓冲区；mkdtemp 只改最后六个字符。建出来的目录权限是 0700。
+        if unsafe { libc::mkdtemp(name.as_mut_ptr().cast()) }.is_null() {
+            return Err(format!("临时目录建不了：{}", std::io::Error::last_os_error()));
+        }
+        name.pop();
+        Ok(Scratch(std::ffi::OsString::from_vec(name).into()))
+    }
+
+    /// 是 root 的话：这里的文件交给账本目录的主人，自己也永久换成他的身份。
+    fn step_down(&self, db: &Path) -> Result<(), String> {
+        use std::os::unix::fs::{lchown, MetadataExt};
+        // SAFETY: 读自己的身份，没有参数。
+        if unsafe { libc::geteuid() } != 0 {
+            return Ok(());
+        }
+        let home = db.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let Ok(m) = std::fs::symlink_metadata(home) else { return Ok(()) };
+        if !m.is_dir() {
+            return Err(format!("{} 不是普通目录（可能是符号链接），没有动它", home.display()));
+        }
+        let (uid, gid) = (m.uid(), m.gid());
+        if uid == 0 {
+            return Ok(());
+        }
+        let give = |p: &Path| lchown(p, Some(uid), Some(gid)).map_err(|e| format!("{}：{e}", p.display()));
+        for f in std::fs::read_dir(&self.0).map_err(|e| e.to_string())?.flatten() {
+            give(&f.path())?;
+        }
+        give(&self.0)?;
+        // SAFETY: 只改本进程的身份，此时还没有别的线程；顺序是先组后用户，改完核对。
+        let ok = unsafe { libc::setgroups(0, std::ptr::null()) == 0 && libc::setgid(gid) == 0 && libc::setuid(uid) == 0 && libc::geteuid() == uid };
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("换不成服务账户的身份：{}", std::io::Error::last_os_error()))
+        }
     }
 }
 
@@ -319,48 +411,57 @@ fn holders(path: &Path) -> Vec<u32> {
     out
 }
 
-/// 把别的程序的数据库整份复制到自己的目录再读：绝不用 SQLite 打开原文件，那样会在旁边建锁文件，
+fn with_wal(p: &Path) -> PathBuf {
+    let mut n = p.as_os_str().to_owned();
+    n.push("-wal");
+    n.into()
+}
+
+/// 把别的程序的数据库整份复制出来再读：绝不用 SQLite 打开原文件，那样会在旁边建锁文件，
 /// 换成别的用户建的，旧程序就打不开了。复制期间原文件变过就重来。
-fn own_copy(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
-    let wal = |p: &Path| {
-        let mut n = p.as_os_str().to_owned();
-        n.push("-wal");
-        PathBuf::from(n)
-    };
+fn fetch(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
     let stamp_of = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
     let to = dir.join(name);
     for _ in 0..5 {
         let before = stamp_of(from).ok_or_else(|| format!("找不到 {}", from.display()))?;
         std::fs::copy(from, &to).map_err(|e| format!("读不了 {}：{e}", from.display()))?;
-        let _ = std::fs::remove_file(wal(&to));
-        if wal(from).exists() {
-            std::fs::copy(wal(from), wal(&to)).map_err(|e| format!("读不了 {}：{e}", wal(from).display()))?;
+        let _ = std::fs::remove_file(with_wal(&to));
+        if with_wal(from).exists() {
+            std::fs::copy(with_wal(from), with_wal(&to)).map_err(|e| format!("读不了 {}：{e}", with_wal(from).display()))?;
         }
         if stamp_of(from) == Some(before) {
-            // 副本是自己的：可以正常打开，把 WAL 合进去
-            let c = Connection::open(&to).map_err(|e| e.to_string())?;
-            let ok: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(|e| format!("{} 不完整：{e}", from.display()))?;
-            return if ok == "ok" { Ok(to) } else { Err(format!("{} 不完整：{ok}", from.display())) };
+            return Ok(to);
         }
         std::thread::sleep(Duration::from_millis(300));
     }
     Err(format!("{} 一直在变，复制不出完整的一份：先停掉旧机器人", from.display()))
 }
 
+/// 打开自己的副本，把 WAL 合进去，检查完整。
+fn merge(copy: &Path, from: &Path) -> Result<Connection, String> {
+    let c = Connection::open(copy).map_err(|e| e.to_string())?;
+    let ok: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(|e| format!("{} 不完整：{e}", from.display()))?;
+    if ok == "ok" { Ok(c) } else { Err(format!("{} 不完整：{ok}", from.display())) }
+}
+
 pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> Done {
     let env = &real(env);
     let c = Config::load(env);
     let to = if rehearse { c.db.with_extension("rehearsal.sqlite3") } else { c.db.clone() };
-    if rehearse {
-        let _ = std::fs::remove_file(&to); // 演练的文件每次重来
-    }
     if from.canonicalize().ok() == to.canonicalize().ok() && to.exists() {
         return Err("新旧账本是同一个文件：本程序要用自己的一份，请把 PREOPEN_DB 或 DATA_DIR 指到别处".into());
     }
-    let _lock = InstanceLock::acquire(&lock_path(&to))?;
     let users = holders(from);
     if !users.is_empty() && !rehearse {
         return Err(format!("旧账本正被进程 {users:?} 打开：先停掉旧机器人（或它的预挂）再迁移。只想演练一遍可以加 --rehearse"));
+    }
+    let copies = Scratch::new()?;
+    let ledger = fetch(from, &copies.0, "ledger.sqlite3")?;
+    let state = state.map(|p| fetch(p, &copies.0, "state.sqlite3").map(|c| (c, p))).transpose()?;
+    copies.step_down(&to)?;
+    let _lock = InstanceLock::acquire(&lock_path(&to))?;
+    if rehearse {
+        let _ = std::fs::remove_file(&to); // 演练的文件每次重来
     }
     if to.exists() {
         let n = verify(&to)?;
@@ -370,8 +471,7 @@ pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> 
     }
     let dir = to.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let copies = Scratch::new(dir)?;
-    let old = open_ledger(&own_copy(from, &copies.0, "ledger.sqlite3")?)?;
+    let old = merge(&ledger, from)?;
     let (rows, odd) = records(&old)?;
     let temp = to.with_extension("migrating");
     let _ = std::fs::remove_file(&temp);
@@ -384,8 +484,8 @@ pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> 
         return Err("复制后的条数对不上，没有启用；旧账本没有变化".into());
     }
     let mut imported = 0;
-    if let Some(state) = state {
-        let s = open_ledger(&own_copy(state, &copies.0, "state.sqlite3")?)?;
+    if let Some((copy, state)) = state {
+        let s = merge(&copy, state)?;
         let text: Option<String> = s.query_row("SELECT v FROM records WHERE k='control:env'", [], |r| r.get(0)).ok();
         let all = text.and_then(|t| serde_json::from_str::<BTreeMap<String, Value>>(&t).ok()).unwrap_or_default();
         let mine: BTreeMap<String, String> = all
@@ -418,7 +518,7 @@ pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> 
 pub fn backup_now(env: &Env, tag: &str) -> Done {
     let c = Config::load(env);
     let tag: String = tag.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').take(24).collect();
-    let p = backup(&open_ledger(&c.db)?, &c.backup_dir, Clock::system().now_ms(), &tag)?;
+    let p = backup(&open_ledger(&c.db)?, &c.backup_dir, &stem_of(&c.db), Clock::system().now_ms(), &tag)?;
     println!("{}", p.display());
     Ok(())
 }
@@ -432,14 +532,35 @@ pub fn verify_file(path: &Path) -> Done {
 
 pub fn restore(env: &Env, from: &Path) -> Done {
     let c = Config::load(env);
-    verify(from)?;
+    let now = Clock::system().now_ms();
+    let copies = Scratch::new()?;
+    let copy = fetch(from, &copies.0, "backup.sqlite3")?;
+    copies.step_down(&c.db)?;
+    let source = merge(&copy, from)?;
+    records(&source)?;
+    if let Some(dry) = kept(&source, crate::app::OWNER).and_then(|o| o.get("dry").and_then(Value::as_bool)).filter(|d| *d != c.dry_run) {
+        let words = |dry: bool| if dry { "模拟运行" } else { "真实环境" };
+        return Err(format!("这份备份是{}的账本，现在是{}：拿错文件了", words(dry), words(c.dry_run)));
+    }
     let _lock = InstanceLock::acquire(&lock_path(&c.db)).map_err(|e| format!("{e}；先停掉程序再恢复"))?;
     if c.db.exists() {
-        let saved = backup(&open_ledger(&c.db)?, &c.backup_dir, Clock::system().now_ms(), "before-restore")?;
+        let saved = backup(&open_ledger(&c.db)?, &c.backup_dir, &stem_of(&c.db), now, "before-restore")?;
         println!("现有账本已另存为 {}", saved.display());
     }
+    // 备份之后的止损、暂停、退出登录都不在里面：恢复出来先暂停，旧的登录作废
+    let pause = Pause { why: "刚从备份恢复，核对过再手动恢复".into(), at: now, emergency: false };
+    source
+        .execute("INSERT INTO settings VALUES ('paused',?1) ON CONFLICT(key) DO UPDATE SET body=excluded.body", [pause.to_json().to_string()])
+        .and_then(|_| source.execute("DELETE FROM settings WHERE key=?1", [crate::web::server::SESSIONS]))
+        .map_err(|e| e.to_string())?;
     let temp = c.db.with_extension("restoring");
-    std::fs::copy(from, &temp).map_err(|e| format!("复制没成：{e}"))?;
+    let _ = std::fs::remove_file(&temp);
+    {
+        let mut new = Connection::open(&temp).map_err(|e| e.to_string())?;
+        rusqlite::backup::Backup::new(&source, &mut new).and_then(|b| b.run_to_completion(1024, Duration::from_millis(1), None)).map_err(|e| format!("复制没成：{e}"))?;
+        new.pragma_update(None, "journal_mode", "DELETE").map_err(|e| e.to_string())?;
+    }
+    verify(&temp)?;
     std::fs::File::open(&temp).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
     for ext in ["-wal", "-shm"] {
         let mut name = c.db.as_os_str().to_owned();
@@ -447,12 +568,13 @@ pub fn restore(env: &Env, from: &Path) -> Done {
         let _ = std::fs::remove_file(PathBuf::from(name));
     }
     std::fs::rename(&temp, &c.db).map_err(|e| format!("改名没成：{e}"))?;
-    println!("已恢复 {}。备份之后新挂的单不在这份账本里，启动后程序会认出来并先停止新挂，按提示处理。", c.db.display());
+    println!("已恢复 {}，现在是暂停状态。\n备份之后新挂的单不在这份账本里，启动后程序会认出来并提醒；暂停会撤掉账本里还挂着的单。\n核对过今天的盈亏和止损之后，再到控制台点“恢复”。", c.db.display());
     Ok(())
 }
 
 pub fn list_backups(env: &Env) -> Done {
-    for p in list(&Config::load(env).backup_dir) {
+    let c = Config::load(env);
+    for p in list(&c.backup_dir, &stem_of(&c.db)) {
         println!("{}", p.display());
     }
     Ok(())
@@ -472,6 +594,9 @@ pub fn approve(env: &Env, what: &str) -> Done {
     let c = effective(env);
     if !c.safe.is_empty() {
         return Err(format!("配置有问题，先改好：{}", c.safe));
+    }
+    if c.dry_run {
+        return Err("现在是模拟运行（DRY_RUN=true），不发任何链上交易。要授权，先在配置里写 DRY_RUN=false（LIVE 可以继续关着，不会下单）".into());
     }
     let max = (c.redeem_max_gwei_milli.max(0) as u128) * 1_000_000;
     let rt = runtime()?;
@@ -571,8 +696,17 @@ mod tests {
         assert_eq!(verify(&old), Ok(4));
         // 备份、恢复
         backup_now(&env, "测试").unwrap();
-        let copy = list(&Config::load(&env).backup_dir).remove(0);
+        let copy = list(&Config::load(&env).backup_dir, "preopen").remove(0);
         restore(&env, &copy).unwrap();
         assert_eq!(verify(&to), Ok(4));
+        // 恢复出来先暂停；备份本身一个字都没改
+        let paused = |p: &Path| kept(&open_ledger(p).unwrap(), "paused").and_then(|v| Pause::from_json(&v));
+        assert!(paused(&to).is_some_and(|p| p.why.contains("备份")) && paused(&copy).is_none());
+        // 模拟的备份不能拿来换真实的账本
+        {
+            let c = Connection::open(&copy).unwrap();
+            c.execute("INSERT INTO settings VALUES (?1,'{\"dry\":true}')", [crate::app::OWNER]).unwrap();
+        }
+        assert!(restore(&env, &copy).unwrap_err().contains("拿错"));
     }
 }

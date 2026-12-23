@@ -39,11 +39,11 @@ impl Timer {
         Ok(Timer(shared))
     }
 
-    /// 改成在 `at` 叫醒；None = 不用叫。
+    /// 改成在 `at` 叫醒；None = 不用叫。以前响过、还没人理的作废：它说的不是这个时刻。
     pub fn arm(&self, at: Option<Instant>) {
         let mut a = self.0.armed.lock();
         if a.at != at {
-            a.at = at;
+            (a.at, a.fired) = (at, None);
             drop(a);
             self.0.changed.notify_one();
         }
@@ -133,6 +133,12 @@ mod tests {
         }
         late.sort();
         assert!(late[25] < Duration::from_millis(1), "中位误差 {:?}", late[25]);
+        // 上一个时刻响过、没人等：换了时刻之后不能马上当成到点
+        t.arm(Some(Instant::now() + Duration::from_millis(2)));
+        std::thread::sleep(Duration::from_millis(10));
+        let next = Instant::now() + Duration::from_millis(30);
+        t.arm(Some(next));
+        assert!(t.fired().await >= next, "旧的响铃当成了新的");
         // 改早、取消
         t.arm(Some(Instant::now() + Duration::from_secs(60)));
         let soon = Instant::now() + Duration::from_millis(5);
