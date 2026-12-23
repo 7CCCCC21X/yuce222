@@ -3,6 +3,7 @@
 用法：HUICE_DIR=/path/to/huice python3 tools/parity/gen_rules.py
 原项目目录只读取、不修改（关掉字节码缓存）。私钥都是公开的测试值。
 """
+import gzip
 import json
 import os
 import pathlib
@@ -23,5 +24,9 @@ RNG = random.Random(20261223)
 def write(name, data):
     OUT.mkdir(parents=True, exist_ok=True)
     path = OUT / name
-    path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
+    if name.endswith(".gz"):
+        path.write_bytes(gzip.compress(text.encode(), 9, mtime=0))
+    else:
+        path.write_text(text, encoding="utf-8")
     print(f"{path.name}: {path.stat().st_size / 1024:.0f} KB")

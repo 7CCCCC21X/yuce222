@@ -667,6 +667,21 @@ impl Pair {
             .sum()
     }
 
+    /// 两边的最终成交都读定之后，按官方结果结清。返回有没有成交在赢的一边；已经结清过返回 None。
+    pub fn settle(&mut self, result: Outcome, now: i64) -> Option<bool> {
+        if self.accounted {
+            return None;
+        }
+        self.accounted = true;
+        self.accounted_day = crate::util::time::beijing_day(now);
+        self.result = Some(result);
+        self.pnl = self.pnl_at(result);
+        if self.legs().all(|(_, l)| l.state.terminal()) {
+            self.phase = Phase::Closed;
+        }
+        Some(self.legs().any(|(s, l)| !l.filled.is_zero() && result.pays(s) > 0))
+    }
+
     /// 只等 Predict 结算市场：两边的最终成交都读完了，市场还没结算。
     pub fn waiting_settle(&self) -> bool {
         self.settle_wait.is_some() && self.legs().all(|(_, l)| l.state.verified())

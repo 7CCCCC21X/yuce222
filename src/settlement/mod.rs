@@ -208,17 +208,7 @@ async fn settle_row(eng: &Arc<Engine>, id: Rid, outcome: Outcome) -> Result<(), 
     let settled = {
         let mut st = eng.lock();
         st.book.edit(id, |p| {
-            if p.accounted {
-                return None;
-            }
-            p.accounted = true;
-            p.accounted_day = beijing_day(now);
-            p.result = Some(outcome);
-            p.pnl = p.pnl_at(outcome);
-            if p.legs().all(|(_, l)| l.state.terminal()) {
-                p.phase = Phase::Closed;
-            }
-            let won = p.legs().any(|(s, l)| !l.filled.is_zero() && outcome.pays(s) > 0);
+            let won = p.settle(outcome, now)?;
             Some((p.pnl, won, p.filled_any(), p.market_id.clone(), p.to_string()))
         })
     };
