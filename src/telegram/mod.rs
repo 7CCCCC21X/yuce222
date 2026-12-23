@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::control::{Changes, Control, Pick};
 use crate::market::CardId;
-use crate::metrics::Stage;
+use crate::metrics::{Count, Stage};
 use crate::network::http_client::Http;
 use crate::review::{self, Archived, Filter};
 use crate::util::num::{usd_short, usd_signed, Usd};
@@ -352,6 +352,7 @@ impl Bot {
                 let x = m.summary(*s);
                 if x.count == 0 { format!("{}：还没有样本", s.label()) } else { format!("{}：中位 {:.2}，P99 {:.2}，最大 {:.2} 毫秒（{} 次）", s.label(), x.p50, x.p99, x.max, x.count) }
             })
+            .chain(std::iter::once(Count::ALL.map(|c| format!("{} {}", c.label(), m.counted(c))).join("，")))
             .collect::<Vec<_>>()
             .join("\n")
     }

@@ -11,7 +11,7 @@ use crate::engine::Engine;
 use crate::market::cards::{Group, CARDS};
 use crate::market::rules::{weekend_words, on_weekend};
 use crate::market::CardId;
-use crate::metrics::Stage;
+use crate::metrics::{Count, Stage};
 use crate::order::book::{open_part, traded_part};
 use crate::order::pair::{level_key, LegState, Pair, Phase};
 use crate::order::refusal::{refusal_words, refused_pair, refused_retry_due, MAX_ATTEMPTS};
@@ -333,6 +333,8 @@ pub fn latency(eng: &Engine) -> Value {
         "table": m.table(), "uptime_s": m.uptime().as_secs(), "scan": eng.disc.status(eng.now()),
         "note": "“本地”只算本机计算、排队和落盘；“网络和交易所”是一次往返，单从客户端分不开网络和对方处理；“合计”是两者相加",
         "focus": focus,
+        // 耗时说明不了的事：没成的、补发的、没撤掉的
+        "counts": Count::ALL.map(|c| json!([c.label(), m.counted(c), c.is_bad()])),
     })
 }
 
@@ -362,7 +364,13 @@ pub fn health(eng: &Engine, system: &super::system::System) -> Value {
     }
     let skew = eng.clock.server_offset_ms();
     let far = skew.is_some_and(|(a, b)| a > 1_500 || b < -1_500);
-    add("时间", !far && eng.clock.steps() == 0, true, skew.map_or("还没和 Predict 对过时间".into(), |(a, b)| format!("Predict 服务器比本机快 {a}～{b} 毫秒；本次运行系统时间跳变 {} 次", eng.clock.steps())));
+    add("时间", !far && eng.clock.steps() == 0 && eng.clock.bias_ms() == 0, true, skew.map_or("还没和 Predict 对过时间".into(), |(a, b)| {
+        let bias = match eng.clock.bias_ms() {
+            0 => String::new(),
+            ms => format!("；本机慢了，已把时刻往前拨 {ms} 毫秒，请检查服务器的时间同步"),
+        };
+        format!("Predict 服务器比本机快 {a}～{b} 毫秒；本次运行系统时间跳变 {} 次{bias}", eng.clock.steps())
+    }));
     add("磁盘", system.disk_free_gb > 1.0, system.disk_free_gb > 0.2, format!("剩余 {:.1} GB（已用 {:.0}%）", system.disk_free_gb, system.disk_used));
     add("内存", system.host_memory_used < 90.0, true, format!("本程序 {:.0} MB，整机已用 {:.0}%", system.memory_mb, system.host_memory_used));
     add("内部任务", eng.panics() == 0, true, format!("{} 个在运行，崩溃重启过 {} 次", eng.tasks_running(), eng.panics()));

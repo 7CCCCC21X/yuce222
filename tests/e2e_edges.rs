@@ -173,7 +173,8 @@ fn staggered(speed: f64, gap: i64) -> (Rig, Vec<(String, i64)>) {
 #[test]
 fn a_request_without_an_answer_holds_up_no_other_window() {
     let (r, plan) = staggered(1.0, 400);
-    r.sim.fault("remove", Fault::Silent, 1); // 第一场的撤单永远没有应答
+    // 第一场的撤单，连同换连接补发的两次，都永远没有应答
+    r.sim.fault_removing(&plan[0].0, Fault::Silent, 3);
     r.wait("后两场准时撤掉", 8, || r.sim.open_on(&plan[1].0).is_empty() && r.sim.open_on(&plan[2].0).is_empty());
     for (s, at) in &plan[1..] {
         let gone = r.sim.orders_on(s).iter().map(|o| o.removed_ms - at).max().unwrap();
@@ -181,7 +182,16 @@ fn a_request_without_an_answer_holds_up_no_other_window() {
     }
     r.wait("第一场两秒后再撤一次，成了", 8, || r.sim.open_on(&plan[0].0).is_empty());
     let late = r.sim.orders_on(&plan[0].0)[0].removed_ms - plan[0].1;
-    assert!((1_800..3_000).contains(&late), "第二次在 {late} 毫秒后");
+    assert!((1_800..3_000).contains(&late), "成的那次在 {late} 毫秒后");
+}
+
+#[test]
+fn a_lost_request_is_sent_again_on_another_connection() {
+    let (r, plan) = staggered(1.0, 5_000);
+    r.sim.fault_removing(&plan[0].0, Fault::Silent, 1);
+    r.wait("第一场撤掉", 8, || r.sim.open_on(&plan[0].0).is_empty());
+    let late = r.sim.orders_on(&plan[0].0)[0].removed_ms - plan[0].1;
+    assert!((450..900).contains(&late), "不等两秒，半秒没应答就换连接补发：{late} 毫秒");
 }
 
 #[test]

@@ -1005,7 +1005,11 @@ impl Predict {
 
     /// 读完整个列表；翻到上限还没完时报错，不能把半份名单当全部。
     pub async fn all_pages(&self, path: &str, query: &str, max_pages: usize) -> ApiResult<(Vec<Value>, usize)> {
-        let size = if path.starts_with("/v2/") { self.page.min(150) } else { self.page };
+        let size = match path {
+            "/v1/positions" => self.page.min(100),
+            p if p.starts_with("/v2/") => self.page.min(150),
+            _ => self.page,
+        };
         let (mut rows, mut after) = (vec![], String::new());
         for n in 1..=max_pages {
             let page = self.page(path, query, &after, size, true, Class::Normal).await?;
@@ -1042,7 +1046,8 @@ impl Predict {
     }
 
     pub async fn positions(&self) -> ApiResult<Vec<Value>> {
-        Ok(self.all_pages("/v1/positions", "", 200).await?.0)
+        // 只要已经出结果的市场；输掉的默认不列。不加条件会把以前全部持仓都翻一遍
+        Ok(self.all_pages("/v1/positions", "isResolved=true", 200).await?.0)
     }
 
     /// 新协议持仓的领取授权。

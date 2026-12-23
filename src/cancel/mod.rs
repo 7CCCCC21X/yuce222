@@ -138,7 +138,7 @@ fn fill(p: &mut Progress, o: &Outcome) {
 // --- 记账 -----------------------------------------------------------------------------------------------------------------
 
 /// 一批撤单的应答写进账本：撤掉的记下离开盘口的时刻，说没有可撤的马上去读它的记录。
-fn answered(eng: &Arc<Engine>, removed: &[String], noop: &[String], planned: i64, trip: &Trip) {
+fn answered(eng: &Arc<Engine>, v2: bool, removed: &[String], noop: &[String], planned: i64, trip: &Trip) {
     eng.sweeps.note_wire(eng, removed.iter().chain(noop), planned, Some(trip.wire));
     eng.sweeps.note_done(eng, removed.iter().chain(noop), planned, trip.done);
     let now = eng.now();
@@ -149,7 +149,7 @@ fn answered(eng: &Arc<Engine>, removed: &[String], noop: &[String], planned: i64
         let mut st = eng.lock();
         let mut touched: Vec<Rid> = vec![];
         for id in removed {
-            let Some(rid) = st.book.by_order_id(id) else { continue };
+            let Some(rid) = st.book.by_order_id(v2, id) else { continue };
             st.book.touch(rid, |p| {
                 let leg = p.legs_mut().map(|(_, l)| l).find(|l| l.id == *id && !l.state.terminal());
                 if let Some(leg) = leg {
@@ -171,7 +171,7 @@ fn answered(eng: &Arc<Engine>, removed: &[String], noop: &[String], planned: i64
             }
         }
         for id in noop {
-            if let Some(rid) = st.book.by_order_id(id) {
+            if let Some(rid) = st.book.by_order_id(v2, id) {
                 if look.last() != Some(&rid) {
                     look.push(rid);
                 }

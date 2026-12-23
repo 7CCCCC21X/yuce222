@@ -14,6 +14,7 @@ use preopen::order::pair::{LegState, Outcome, Pair, Phase, Side};
 use preopen::order::refusal::{balance_refused, counts_against, refusal_words};
 use preopen::review;
 use preopen::strategy::{differs, relevel, Differ};
+use preopen::util::num::Shares;
 use preopen::util::time::beijing_day;
 use serde_json::{json, Value};
 
@@ -212,7 +213,7 @@ fn review_alike(b: &Book, want: &Value, n: usize) {
 fn every_step_of_the_books_is_alike() {
     let f = fixture();
     let days: Vec<&str> = list(&f["days"]).iter().map(text).collect();
-    let mut steps = 0;
+    let (mut steps, mut stricter) = (0, 0);
     for (n, scene) in list(&f["scenes"]).iter().enumerate() {
         let s = settings(&scene["env"]);
         let mut b = book(&scene["rows"]);
@@ -266,12 +267,27 @@ fn every_step_of_the_books_is_alike() {
                 let ahead = start - now >= s.timing(card, None).entry_cutoff() * 1000;
                 let (levels, waiting) = if ahead { b.wanted_levels(slug, card, start, &s, now, |_| false) } else { Default::default() };
                 let got: Vec<Value> = levels.iter().map(|(k, l, c, n)| json!([k, l, format!("0.{:02}", c.0), n])).collect();
-                assert_eq!(json!([got, waiting]), *want, "该挂的档 {at}");
+                // 唯一有意比原版严的地方：删掉的档让了位（键@次数），一分钟内又加回来，原版会在它旁边再挂一份；
+                // 这里等旧的核对完，已经按这个价格和份数成交过的不再挂
+                let mut waits = want[1].as_u64().unwrap() as u32;
+                let want: Vec<&Value> = list(&want[0])
+                    .iter()
+                    .filter(|x| {
+                        let (key, price, shares) = (text(&x[0]), text(&x[2]), x[3].as_u64().unwrap() as u32);
+                        let aside: Vec<_> = b.iter().map(|(_, p)| p).filter(|p| p.slug.starts_with(&format!("{key}@"))).collect();
+                        let open = aside.iter().any(|p| !p.accounted);
+                        waits += open as u32;
+                        let taken = open || aside.iter().any(|p| p.filled_any() && format!("0.{:02}", p.price.0) == price && p.shares == Shares::whole(shares.into()));
+                        stricter += taken as usize;
+                        !taken
+                    })
+                    .collect();
+                assert_eq!(json!([got, waiting]), json!([want, waits]), "该挂的档 {at}");
             }
         }
         review_alike(&b, &scene["review"], n);
     }
-    assert!(steps > 10_000, "{steps}");
+    assert!(steps > 10_000 && stricter > 0 && stricter < steps / 50, "{steps} 步，其中 {stricter} 次比原版严");
 }
 
 #[test]

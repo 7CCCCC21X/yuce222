@@ -25,7 +25,13 @@ OUT=dist/$NAME
 rm -rf "$OUT"
 mkdir -p "$OUT"
 cp "$BIN" "$OUT/"
-cp -R deploy docs README.md "$OUT/"
+# 只打包 Git 里有的文件：顺手放在目录里的 .env 之类绝不能跟着出去
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  git ls-files -z deploy docs README.md | xargs -0 cp --parents -t "$OUT"
+else
+  cp -R deploy docs README.md "$OUT/"
+  find "$OUT" -name '.env' -delete
+fi
 (cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
 tar -C dist --owner=0 --group=0 -czf "dist/$NAME.tar.gz" "$NAME"
 (cd dist && sha256sum "$NAME.tar.gz" | tee "$NAME.tar.gz.sha256")

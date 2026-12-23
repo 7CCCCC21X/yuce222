@@ -374,3 +374,21 @@ fn old_fills_leave_memory_but_not_the_books() {
     let known = r.block(eng.store.history_markets(vec![p.market_id.to_string(), "999".into()])).unwrap();
     assert_eq!(known.len(), 1);
 }
+
+#[test]
+fn a_list_without_states_is_not_a_reason_to_withdraw() {
+    let r = rig(20.0, &[]);
+    r.wait("都挂上", 20, || r.sim.open().len() >= 8);
+    r.sim.st.lock().bare_series = true;
+    let before = r.sim.orders().iter().filter(|o| o.status == "CANCELLED").count();
+    let from = r.sim.seen("series").len();
+    r.wait("系列接口又读了几次", 60, || r.sim.seen("series").len() >= from + 2);
+    r.pass(5_000);
+    let early: Vec<_> = r.sim.orders().iter().filter(|o| o.status == "CANCELLED").map(|o| o.reason.clone()).collect();
+    assert!(early.len() <= before + 2, "没写状态不等于出了问题：{} → {}，{}", before, early.len(), r.describe());
+    // 单独读到真的停了，照样撤
+    let s = slug(NOON + 30 * MIN);
+    r.wait("这一场挂着", 20, || r.sim.open_on(&s).len() == 2);
+    r.sim.set_market(&s, "PAUSED", "OPEN");
+    r.wait("撤掉", 60, || r.sim.open_on(&s).is_empty());
+}

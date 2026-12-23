@@ -50,7 +50,7 @@ as_service() {
 bind_of() { local b; b=$(setting WEB_BIND); printf '%s' "${b:-127.0.0.1:8787}"; }
 healthy() { [ "$(curl -fsS --max-time 5 -H "Host: localhost" "http://$(bind_of)/healthz" 2>/dev/null)" = ok ]; }
 
-setting() { sed -n "s/^[[:space:]]*$1=//p" "$ENV_FILE" 2>/dev/null | tail -1 | tr -d "\"'"; }
+setting() { sed -n "s/^[[:space:]]*$1=//p" "$ENV_FILE" 2>/dev/null | tail -1 | sed 's/[[:space:]]#.*$//' | tr -d "\"'" | sed 's/[[:space:]]*$//'; }
 
 # 没有这个链接时输出空，不算出错
 release_of() { if [ -L "$HOME_DIR/$1" ]; then basename "$(readlink "$HOME_DIR/$1")"; fi; }
@@ -61,9 +61,8 @@ previous_release() { release_of previous; }
 check_package() {
   local pkg=$1
   [ -x "$pkg/$APP" ] || die "$pkg 里没有可执行的 $APP：请用 deploy/package.sh 打的包"
-  if [ -f "$pkg/SHA256SUMS" ]; then
-    (cd "$pkg" && sha256sum --quiet -c SHA256SUMS) || die "包里的文件和校验和对不上：重新上传"
-  fi
+  [ -f "$pkg/SHA256SUMS" ] || die "$pkg 里没有 SHA256SUMS：请用 deploy/package.sh 打的包"
+  (cd "$pkg" && sha256sum --quiet -c SHA256SUMS) || die "包里的文件和校验和对不上：重新上传"
   "$pkg/$APP" version >/dev/null 2>&1 || die "程序在这台机器上跑不起来（CPU 架构或系统版本不对）：$("$pkg/$APP" version 2>&1 | head -2)"
 }
 
@@ -89,6 +88,16 @@ switch_to() {
     ln -sfn "releases/$old" "$HOME_DIR/previous.new" && mv -Tf "$HOME_DIR/previous.new" "$HOME_DIR/previous"
   fi
   ln -sfn "releases/$name" "$HOME_DIR/current.new" && mv -Tf "$HOME_DIR/current.new" "$HOME_DIR/current"
+}
+
+# 服务账户能在自己的目录里放符号链接：root 建目录、改权限之前先确认不是链接
+real_dir() {
+  local d
+  for d in "$@"; do
+    if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then
+      die "$d 不是普通目录（是符号链接或文件），没有动它：先看清楚是谁放的"
+    fi
+  done
 }
 
 put_units() {

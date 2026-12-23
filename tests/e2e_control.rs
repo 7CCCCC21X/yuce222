@@ -461,3 +461,28 @@ fn a_crash_in_the_middle_of_placing_leaves_nothing_unattended() {
     r.wait("接着挂别的", 30, || r.pairs().len() > had + 1);
     r.wait("核对清楚", 60, || r.pair(&slug).is_some_and(|p| p.accounted));
 }
+
+#[test]
+fn resuming_under_the_account_line_says_what_to_do() {
+    let r = rig(60.0, &[("LIVE_MAX_DAILY_LOSS_USD", "9"), ("PREOPEN_SHARES", "20")]);
+    let c = &r.app().control;
+    r.wait("挂上", 20, || r.sim.open().len() >= 8);
+    let start = NOON + 10 * MIN;
+    let s = slug(start);
+    r.wait("这一场挂上", 20, || r.sim.open_on(&s).len() == 2);
+    r.sim.fill(&s, 1, 20);
+    r.until(start + 5 * MIN);
+    r.sim.resolve(&s, 2);
+    r.wait("亏到线，全部撤掉", 40, || r.eng().lock().gate.kill.is_some() && r.sim.open().is_empty());
+    // 还在线下：按恢复解除不了，要说清楚怎么办，记录也不能丢
+    let said = c.resume("测试", true).unwrap_err();
+    assert!(said.contains("停机线改到大于") && said.contains("0 点自动恢复"), "{said}");
+    assert!(r.eng().lock().gate.kill.is_some());
+    // 同时按过暂停的：暂停解除，但说明还停着
+    r.block(c.pause("测试"));
+    let said = c.resume("测试", true).unwrap();
+    assert!(said.contains("还不会挂单") && said.contains("停机线"), "{said}");
+    // 改线之后恢复挂单
+    r.block(c.apply(&change(&[("LIVE_MAX_DAILY_LOSS_USD", "50")]), "测试")).unwrap();
+    r.wait("重新挂上", 30, || r.eng().lock().gate.kill.is_none() && r.sim.open().len() >= 6);
+}

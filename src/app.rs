@@ -89,9 +89,12 @@ impl App {
         let config = Config::load(&merged(&base, &saved));
         crate::market::cards::use_testnet_links(config.identity.chain_id == 97);
         let threads = |name: &str, n: usize| {
-            tokio::runtime::Builder::new_multi_thread().worker_threads(n).thread_name(name).enable_all().build().map_err(|e| e.to_string())
+            // 算口令、复盘这些重活最多同时四件：再多就是有人在捣乱
+            tokio::runtime::Builder::new_multi_thread().worker_threads(n).max_blocking_threads(4).thread_name(name).enable_all().build().map_err(|e| e.to_string())
         };
-        let core = threads("core", config.core_threads.max(1))?;
+        // 0 = 按核数：至少两个（扫描在解析应答时下单不用等它），再多也用不上
+        let auto = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4);
+        let core = threads("core", if config.core_threads == 0 { auto } else { config.core_threads })?;
         let side = threads("side", 2)?;
         let urgent = Urgent::start(config.cancel_cpu)?;
 
@@ -288,8 +291,10 @@ fn owner(l: &Loaded, dry: bool, maker: &str, chain: u64) -> Result<Option<Value>
 
 /// 模拟运行重启后，把账本里还挂着的模拟单放回模拟挂单簿。
 fn seed_paper(eng: &Engine) {
-    let st = eng.lock();
-    for (_, p) in st.book.working().filter(|(_, p)| p.phase != Phase::Closed) {
+    if !eng.api.is_dry() {
+        return; // 真实账本里的单绝不能进模拟挂单簿
+    }
+    for p in eng.pick_working(|_, _, p| (p.phase != Phase::Closed).then(|| p.clone())) {
         let Ok(money) = amounts(p.v2, p.price, p.shares) else { continue };
         for (_, l) in p.legs().filter(|(_, l)| l.state == LegState::Open) {
             eng.api.paper.seed(OrderRow {

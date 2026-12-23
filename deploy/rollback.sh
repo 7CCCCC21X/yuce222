@@ -32,6 +32,7 @@ if systemctl is-active --quiet "$APP"; then
   wait_quiet
 fi
 switch_to "$NAME"
+install -m 755 "$HOME_DIR/current/deploy/wrapper.sh" "$WRAPPER"
 put_units "$HOME_DIR/current/deploy"
 if [ $RUNNING = 0 ]; then
   ok "已换回 $NAME。服务没有在运行，没有启动它"

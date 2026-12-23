@@ -118,6 +118,8 @@ pub struct State {
     pub stranger_ids: Vec<String>,
     /// 停用了的接口 Key：登录和登录后的请求都拒绝。
     pub dead_keys: Vec<String>,
+    /// 系列接口里的市场不写状态。
+    pub bare_series: bool,
     /// 链节点全都只回“超过限额”。
     pub chain_down: bool,
     /// 开场在这段时间里的场次从来不发布。
@@ -315,6 +317,10 @@ impl Sim {
     pub fn fault_on(&self, slug: &str, f: Fault, times: usize) {
         self.st.lock().faults.entry("place").or_default().extend(std::iter::repeat_n((slug.to_string(), f), times));
     }
+    /// 只对撤这一场的请求出错。
+    pub fn fault_removing(&self, slug: &str, f: Fault, times: usize) {
+        self.st.lock().faults.entry("remove").or_default().extend(std::iter::repeat_n((slug.to_string(), f), times));
+    }
     /// 断网 / 恢复。
     pub fn set_down(&self, down: bool) {
         self.down.store(down, Ordering::Relaxed);
@@ -473,7 +479,11 @@ impl Sim {
         }
         let (fault, (ok, heads)) = {
             let mut st = self.st.lock();
-            let slug = if kind == "place" { self.slug_of(&st, &body) } else { String::new() };
+            let slug = match kind {
+                "place" => self.slug_of(&st, &body),
+                "remove" => Sim::slug_removed(&st, &body),
+                _ => String::new(),
+            };
             let list = st.faults.entry(kind).or_default();
             let at = list.iter().position(|(on, _)| on.is_empty() || *on == slug);
             let fault = at.and_then(|i| list.remove(i)).map(|x| x.1);
@@ -540,6 +550,17 @@ impl Sim {
     }
 
     /// 下单正文说的是哪一场。
+    /// 撤单请求里第一张认得的单是哪一场的。
+    fn slug_removed(st: &State, body: &[u8]) -> String {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let v = v.get("data").unwrap_or(&v);
+        let listed = |k: &str| v.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+        let (ids, hashes) = (listed("ids"), listed("hashes"));
+        let has = |list: &[Value], x: &str| list.iter().any(|w| w.as_str().map_or(w.to_string(), str::to_string) == x);
+        let found = st.orders.values().find(|o| has(&ids, &o.id) || has(&hashes, &o.hash));
+        found.and_then(|o| st.markets.get(&o.market)).map(|m| m.slug.clone()).unwrap_or_default()
+    }
+
     fn slug_of(&self, st: &State, body: &[u8]) -> String {
         let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
         let node = v.get("order").unwrap_or(&v["data"]["order"]);
@@ -586,7 +607,10 @@ impl Sim {
                     start = card.get().next_start(start);
                 }
                 let from: usize = query(path, "after").and_then(|a| a.parse().ok()).unwrap_or(0);
-                let page: Vec<Value> = rows.iter().skip(from).take(100).map(Sim::category_json).collect();
+                let mut page: Vec<Value> = rows.iter().skip(from).take(100).map(Sim::category_json).collect();
+                if st.bare_series {
+                    page.iter_mut().filter_map(|c| c["markets"][0].as_object_mut()).for_each(|m| m.retain(|k, _| k != "status" && k != "tradingStatus"));
+                }
                 let more = from + page.len() < rows.len();
                 Reply(
                     200,

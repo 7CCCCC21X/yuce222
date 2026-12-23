@@ -393,7 +393,7 @@ impl Judge<'_> {
 }
 
 impl Gate {
-    /// 账户日亏损停机：触发后当天有效，重启也不解除；把线改大、改成 0，或者到了第二天才解除。
+    /// 账户日亏损停机：触发后当天有效，重启也不解除。亏损还在线下时只能改线或等到第二天；赢回线上之后可以人工恢复。
     pub fn check_kill(&mut self, book: &Book, live: &Live, now: i64) -> StopNews {
         let (mut news, today, line) = (StopNews::default(), beijing_day(now), live.config.max_daily_loss);
         if self.kill.as_ref().is_some_and(|k| k.day != today) {
@@ -693,6 +693,10 @@ mod tests {
         assert!(g.check_kill(&b, &l, now).changed);
         b.insert(lost(&beijing_day(now), Usd::whole(150), 2)).unwrap();
         assert!(judge(&g, &b, &l, now).withdrawing().unwrap().contains("停机"), "赢回来也要等人工恢复或第二天");
+        assert!(!g.check_kill(&b, &l, now).changed);
+        let tomorrow = day_end_ms(&beijing_day(now)) + 1;
+        assert!(g.check_kill(&b, &l, tomorrow).changed && g.kill.is_none(), "昨天的触发不留到今天");
+        assert!(judge(&g, &b, &l, tomorrow).withdrawing().is_none());
     }
 
     #[test]

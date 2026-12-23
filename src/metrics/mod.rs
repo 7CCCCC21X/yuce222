@@ -93,6 +93,10 @@ impl Count {
             Count::PlaceUnknown => "下单结果未知",
         }
     }
+    /// 出现一次就值得看一眼的；其余是网络不好时的正常应对。
+    pub const fn is_bad(self) -> bool {
+        matches!(self, Count::CancelMissed | Count::CancelEarly)
+    }
 }
 
 pub struct Metrics {

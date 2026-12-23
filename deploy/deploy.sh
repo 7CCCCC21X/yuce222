@@ -22,7 +22,8 @@ fi
 ARCH=$(remote "uname -m" | tr -d '\r\n')
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 NAME=predict-preopen-$VERSION-$ARCH
-[ -f "dist/$NAME.tar.gz" ] || bash deploy/package.sh "$ARCH"
+# 每次都重新打包：版本号没变、代码变了的时候，不能把旧程序送上去（没改过的话编译会直接跳过）
+bash deploy/package.sh "$ARCH"
 if remote "test -L /opt/predict-preopen/current" 2>/dev/null; then
   DO=update.sh WORD="升级（先备份账本，挑没有到点撤单的空档重启，起不来自动退回）"
 else
@@ -33,6 +34,9 @@ echo "版本：$VERSION，$(cut -c1-16 "dist/$NAME.tar.gz.sha256")…"
 echo "动作：$WORD"
 read -r -p "输入 yes 继续：" SURE
 [ "$SURE" = yes ] || { echo "没有动任何东西"; exit 1; }
-send "dist/$NAME.tar.gz" "/tmp/$NAME.tar.gz"
+# 放在名字猜不到、只有自己进得去的目录里：别人换不了校验之后、安装之前的文件
+DIR=$(remote "mktemp -d" | tr -d '\r\n')
+case "$DIR" in /*) ;; *) echo "❌ 在服务器上建临时目录没成" >&2; exit 1 ;; esac
+send "dist/$NAME.tar.gz" "$DIR/$NAME.tar.gz"
 SUM=$(cut -d' ' -f1 "dist/$NAME.tar.gz.sha256")
-remote_tty "set -e; cd /tmp; echo '$SUM  $NAME.tar.gz' | sha256sum -c --quiet; rm -rf 'preopen-unpack'; mkdir preopen-unpack; tar -xzf '$NAME.tar.gz' -C preopen-unpack; sudo bash 'preopen-unpack/$NAME/deploy/$DO'; rm -rf preopen-unpack '$NAME.tar.gz'"
+remote_tty "set -e; cd '$DIR'; trap 'cd /; rm -rf \"$DIR\"' EXIT; echo '$SUM  $NAME.tar.gz' | sha256sum -c --quiet; tar -xzf '$NAME.tar.gz'; sudo bash '$NAME/deploy/$DO'"

@@ -701,7 +701,13 @@ async fn known_pass(eng: Arc<Engine>) {
                 continue;
             }
             match rounds(&eng, card, whole).await {
-                Ok(true) => continue,
+                Ok(true) => {
+                    // 系列里没列出来、或者没写状态的场次，还是按编号单独读
+                    let st = eng.lock();
+                    let unread = |slug: &str| st.book.window(slug).any(|(_, p)| p.phase == Phase::Active && p.meta_ms < now);
+                    checks.extend(need.check.into_iter().filter(|(_, (slug, _))| unread(slug)).map(|(id, (slug, p))| (id, slug, p)));
+                    continue;
+                }
                 Ok(false) => {
                     // 系列接口里一场都没有，可明明有已发布的：这张卡先改用逐场读
                     eng.disc.inner.lock().no_series.insert(card, eng.now() + 3_600_000);
@@ -736,7 +742,7 @@ async fn known_pass(eng: Arc<Engine>) {
     }
     for (id, slug, protocol) in checks.into_iter().take(READS) {
         match eng.api.market(&id, &slug, protocol, Class::Low).await {
-            Ok(l) => check_states(&eng, &[Arc::new(l)]).await,
+            Ok(l) => check_states(&eng, &[Arc::new(l)], true).await,
             Err(e) => {
                 eng.disc.inner.lock().note = format!("核对市场状态：{e}");
                 return;
@@ -772,7 +778,7 @@ async fn rounds(eng: &Arc<Engine>, card: CardId, whole: bool) -> Result<bool, Ap
                 }
             }
         }
-        check_states(eng, &list).await;
+        check_states(eng, &list, false).await;
         let last = list.last().map_or(0, |l| l.start);
         for l in list {
             if l.start > eng.disc.listed(card) {
@@ -796,7 +802,8 @@ async fn rounds(eng: &Arc<Engine>, card: CardId, whole: bool) -> Result<bool, Ap
 }
 
 /// 用刚读到的市场状态核对挂着的单：撮合开了的记下时刻，不再接受下单的撤掉。
-async fn check_states(eng: &Arc<Engine>, list: &[Arc<Listing>]) {
+/// `sure`：按编号单独读的那一场。系列接口里没写状态的不算读过，等单独读时再定。
+async fn check_states(eng: &Arc<Engine>, list: &[Arc<Listing>], sure: bool) {
     let now = eng.now();
     let mut gone: Vec<(Vec<u64>, String)> = vec![];
     let mut opened = vec![];
@@ -808,8 +815,8 @@ async fn check_states(eng: &Arc<Engine>, list: &[Arc<Listing>]) {
             if rows.is_empty() {
                 continue;
             }
-            if l.status.is_empty() || l.trading.is_empty() {
-                continue; // 没写状态 = 不知道，不能当成出了问题去撤单
+            if !sure && (l.status.is_empty() || l.trading.is_empty()) {
+                continue;
             }
             let open = l.trading.eq_ignore_ascii_case("OPEN");
             for id in &rows {

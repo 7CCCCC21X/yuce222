@@ -141,7 +141,7 @@ impl Endpoint {
             return Err("地址里没有主机名".into());
         }
         let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
-        let proxy = if scheme == Scheme::Https { env_proxy(&host) } else { None };
+        let proxy = if scheme == Scheme::Https { env_proxy(&host)? } else { None };
         Ok((Endpoint { scheme, host, port, proxy }, path.to_string()))
     }
 
@@ -164,15 +164,19 @@ impl Endpoint {
 }
 
 /// `HTTPS_PROXY` / `NO_PROXY`。谷歌云服务器一般没有；有的话照用。
-fn env_proxy(host: &str) -> Option<Proxy> {
-    let var = |a: &str, b: &str| std::env::var(a).or_else(|_| std::env::var(b)).ok().filter(|v| !v.trim().is_empty());
-    let raw = var("HTTPS_PROXY", "https_proxy")?;
-    if let Some(no) = var("NO_PROXY", "no_proxy") {
-        for item in no.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let item = item.trim_start_matches('*').trim_start_matches('.');
-            if item.is_empty() || host == item || host.ends_with(&format!(".{item}")) {
-                return None;
-            }
+fn env_proxy(host: &str) -> Result<Option<Proxy>, String> {
+    let var = |a: &str, b: &str| std::env::var(a).or_else(|_| std::env::var(b)).unwrap_or_default();
+    proxy_for(host, &var("HTTPS_PROXY", "https_proxy"), &var("NO_PROXY", "no_proxy"))
+}
+
+fn proxy_for(host: &str, raw: &str, no: &str) -> Result<Option<Proxy>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    for item in no.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let item = item.trim_start_matches('*').trim_start_matches('.');
+        if item.is_empty() || host == item || host.ends_with(&format!(".{item}")) {
+            return Ok(None);
         }
     }
     let rest = raw.trim().strip_prefix("http://").unwrap_or(raw.trim()).trim_end_matches('/');
@@ -180,8 +184,12 @@ fn env_proxy(host: &str) -> Option<Proxy> {
         Some((a, h)) => (Some(a.to_string()), h),
         None => (None, rest),
     };
-    let (host, port) = address.rsplit_once(':')?;
-    Some(Proxy { host: host.to_string(), port: port.parse().ok()?, auth })
+    let read = || {
+        let (host, port) = address.rsplit_once(':')?;
+        Some(Proxy { host: host.to_string(), port: port.parse().ok()?, auth: auth.clone() }).filter(|p| !p.host.is_empty() && !p.host.contains('/'))
+    };
+    // 读不懂时不能悄悄直连，也不能拿错误的地址一直试
+    read().map(Some).ok_or_else(|| "环境变量 HTTPS_PROXY 要写成 http://主机:端口（不支持 https:// 和 socks5:// 开头的）；不用代理就去掉它".into())
 }
 
 /// 套接字上的读写计量。
@@ -839,6 +847,22 @@ mod tests {
         let (e, _) = Endpoint::parse("https://user:pw@node.example:8443/key").unwrap();
         assert_eq!(e.authority(), "node.example:8443");
         assert!(Endpoint::parse("ftp://x").is_err() && Endpoint::parse("https:///x").is_err());
+    }
+
+    #[test]
+    fn a_proxy_that_cannot_be_read_is_an_error() {
+        let find = |raw: &str, no: &str| proxy_for("api.predict.fun", raw, no);
+        assert!(find("", "").unwrap().is_none() && find("  ", "").unwrap().is_none());
+        for raw in ["http://127.0.0.1:3128", "127.0.0.1:3128/", " http://me:pw@127.0.0.1:3128/ "] {
+            let p = find(raw, "localhost,.example.com").unwrap().unwrap();
+            assert_eq!((p.host.as_str(), p.port, p.auth.is_some()), ("127.0.0.1", 3128, raw.contains('@')), "{raw}");
+        }
+        for no in ["predict.fun", ".predict.fun", "*.predict.fun", "a,api.predict.fun", "*"] {
+            assert!(find("http://127.0.0.1:3128", no).unwrap().is_none(), "{no}");
+        }
+        for raw in ["https://127.0.0.1:3128", "socks5://127.0.0.1:1080", "http://127.0.0.1", "http://:80", "http://主机:端口"] {
+            assert!(find(raw, "").is_err(), "{raw}：读不懂不能悄悄直连");
+        }
     }
 
     #[tokio::test]

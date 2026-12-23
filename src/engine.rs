@@ -77,6 +77,7 @@ pub struct State {
     /// 正在分批慢慢撤的记录。
     pub bulk: HashSet<Rid>,
     pub kept: HashMap<Rid, Kept>,
+    pub dropped: Dropped,
     /// 场次 → 其中按旧档位表保持原样的记录：清完之前不往这一场加档。
     pub frozen: HashMap<Arc<str>, Vec<Rid>>,
 }
@@ -192,7 +193,6 @@ pub struct Engine {
     pub queue: Queue,
     pub disc: Discovery,
     pub allowances: Allowances,
-    pub dropped: Dropped,
     /// 签名钱包的 BNB 余额和读到的时刻。
     pub bnb: Mutex<Option<(i64, Usd)>>,
     pub quotes: Quotes,
@@ -253,7 +253,6 @@ impl Engine {
             queue: Queue::default(),
             disc: Discovery::default(),
             allowances: Allowances::default(),
-            dropped: Dropped::default(),
             bnb: Mutex::default(),
             quotes: p.quotes,
             timer,
@@ -524,7 +523,7 @@ impl Engine {
         st.kept.remove(&id);
         st.asking.remove(&id);
         let p = st.book.remove(id, true)?;
-        p.legs().for_each(|(_, l)| self.dropped.note(l.hash.clone()));
+        p.legs().for_each(|(_, l)| st.dropped.note(l.hash.clone()));
         Some(p)
     }
 }

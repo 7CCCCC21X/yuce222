@@ -22,12 +22,13 @@ if [ -z "$ROOT" ] && ! id "$RUN_USER" >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir "$DATA" --shell /usr/sbin/nologin "$RUN_USER"
   ok "建了系统用户 $RUN_USER（不能登录）"
 fi
-own() { [ -n "$ROOT" ] || chown "$@"; }
+own() { [ -n "$ROOT" ] || chown -h "$@"; }
+real_dir "$HOME_DIR" "$HOME_DIR/releases" "$ETC" "$ETC/secrets" "$DATA" "$LOGS"
 install -d -m 755 "$HOME_DIR/releases"
 install -d -m 750 "$ETC" "$ETC/secrets"
 own "root:$RUN_USER" "$ETC" "$ETC/secrets"
-install -d -m 750 "$DATA" "$DATA/backups" "$LOGS"
-own "$RUN_USER:$RUN_USER" "$DATA" "$DATA/backups" "$LOGS"
+install -d -m 750 "$DATA" "$LOGS"
+own "$RUN_USER:$RUN_USER" "$DATA" "$LOGS"
 
 say "== 3. 程序"
 NAME=$(put_release "$PKG")
@@ -66,8 +67,8 @@ else
 装好了，还没有启动。接下来：
   1. 设控制台口令：   sudo $APP hash-password
      把输出的整行写进 $ENV_FILE
-  2. 放接口 Key：     sudo install -m 640 -g $RUN_USER /dev/stdin $ETC/secrets/PREDICT_API_KEY
-     （粘贴后按 Ctrl+D。私钥等真正要上实盘时再放，文件名 PREDICT_PRIVATE_KEY）
+  2. 放接口 Key：     sudo $APP secret PREDICT_API_KEY
+     （输入时不显示。私钥等真正要上实盘时再放：sudo $APP secret PREDICT_PRIVATE_KEY）
   3. 检查：           sudo $APP check
   4. 启动（模拟运行）： sudo systemctl start $APP $APP-health.timer
   5. 看状态：         sudo $HOME_DIR/current/deploy/status.sh

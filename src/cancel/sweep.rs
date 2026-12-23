@@ -140,6 +140,7 @@ impl How {
 
 struct Run<'a> {
     eng: &'a Arc<Engine>,
+    v2: bool,
     how: How,
     /// 重发、拆开的、漏答的。
     front: VecDeque<Batch>,
@@ -157,6 +158,7 @@ pub async fn sweep(eng: &Arc<Engine>, v2: bool, batches: Vec<Batch>, how: How) -
     let started = Instant::now();
     let mut run = Run {
         eng,
+        v2,
         how,
         front: VecDeque::new(),
         pending: batches.into(),
@@ -291,7 +293,7 @@ impl Run<'_> {
                 missing.push(id);
             }
         }
-        answered(self.eng, &gone, &none, self.how.planned, &trip);
+        answered(self.eng, self.v2, &gone, &none, self.how.planned, &trip);
         self.eng.sweeps.note_wire(self.eng, missing.iter(), self.how.planned, Some(trip.wire));
         self.out.removed.extend(gone);
         self.out.noop.extend(none);

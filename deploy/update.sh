@@ -21,23 +21,27 @@ fi
 if [ -f "$(as_service "$HOME_DIR/current/$APP" ledger-path)" ]; then
   ok "账本已备份：$(as_service "$HOME_DIR/current/$APP" backup before-update)"
 fi
-install -m 755 "$PKG/deploy/wrapper.sh" "$WRAPPER"
-put_units "$PKG/deploy"
+# 服务单元和命令跟着版本走：退回时一起换回去
+use_release() {
+  switch_to "$1"
+  install -m 755 "$HOME_DIR/releases/$1/deploy/wrapper.sh" "$WRAPPER"
+  put_units "$HOME_DIR/releases/$1/deploy"
+}
 if ! systemctl is-active --quiet "$APP"; then
-  switch_to "$NAME"
+  use_release "$NAME"
   prune_releases
   ok "已换成 $NAME。服务原来就没有在运行，没有启动它"
   exit 0
 fi
 wait_quiet
-switch_to "$NAME"
+use_release "$NAME"
 if restart_and_check; then
   prune_releases
   ok "已升级：$OLD → $NAME"
 else
   warn "新版本没有正常起来，自动退回 $OLD"
   journalctl -u "$APP" -n 25 --no-pager 2>/dev/null || true
-  switch_to "$OLD"
+  use_release "$OLD"
   if restart_and_check; then
     die "已退回 $OLD，正在正常运行；升级没有成功"
   fi

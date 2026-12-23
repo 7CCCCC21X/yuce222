@@ -305,7 +305,7 @@ fn by_preopen(wallet: &Wallet, r: &OrderRow) -> bool {
     }
     let (price, text) = (Cents((r.stake / shares / CENT_WEI as u128) as u8), shares.to_string());
     let chain = wallet.contracts.chain_id;
-    (0..16).any(|l| (0..8).any(|a| salt(chain, wallet.maker_lower(), &r.market_id, &r.token, r.expires, price, &text, l, a) == want))
+    (0..16).any(|l| (0..64).any(|a| salt(chain, wallet.maker_lower(), &r.market_id, &r.token, r.expires, price, &text, l, a) == want))
 }
 
 /// 交接的事只和真实账本有关，不管现在是不是模拟运行。

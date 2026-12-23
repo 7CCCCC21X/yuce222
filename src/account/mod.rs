@@ -276,7 +276,7 @@ pub fn preopen_made(eng: &Engine, r: &OrderRow) -> bool {
     let (price, shares) = (Cents((price / CENT_WEI) as u8), Shares(r.amount).to_string());
     let chain = eng.wallet.contracts.chain_id;
     (0..16).any(|level| {
-        (0..8)
+        (0..64)
             .any(|attempt| salt(chain, eng.wallet.maker_lower(), &r.market_id, &r.token, r.expires, price, &shares, level, attempt) == want)
     })
 }
@@ -287,7 +287,7 @@ fn strangers(eng: &Engine, rows: &[OrderRow]) -> Vec<Stranger> {
     let mut unknown: Vec<&OrderRow> = vec![];
     for part in rows.chunks(500) {
         let st = eng.lock();
-        unknown.extend(part.iter().filter(|r| st.book.by_hash(&r.hash).is_none() && st.book.by_order_id(&r.id).is_none()));
+        unknown.extend(part.iter().filter(|r| st.book.by_hash(&r.hash).is_none() && st.book.by_order_id(r.v2, &r.id).is_none()));
     }
     // 认过的不再认一遍：每认一张要试一百多个盐
     let before: HashMap<String, (i64, bool)> = eng.lock().gate.snap.strangers.iter().map(|s| (s.id.clone(), (s.since, s.ours))).collect();
@@ -308,18 +308,17 @@ fn strangers(eng: &Engine, rows: &[OrderRow]) -> Vec<Stranger> {
 
 /// 本次运行里发过、后来从账本删掉的单（被判定没发出去）的哈希。
 #[derive(Default)]
-pub struct Dropped(Mutex<VecDeque<Arc<str>>>);
+pub struct Dropped(VecDeque<Arc<str>>);
 
 impl Dropped {
-    pub fn note(&self, hash: Arc<str>) {
-        let mut q = self.0.lock();
-        q.push_back(hash);
-        while q.len() > 4096 {
-            q.pop_front();
+    pub fn note(&mut self, hash: Arc<str>) {
+        self.0.push_back(hash);
+        while self.0.len() > 4096 {
+            self.0.pop_front();
         }
     }
     fn has(&self, hash: &str) -> bool {
-        self.0.lock().iter().any(|h| **h == *hash)
+        self.0.iter().any(|h| **h == *hash)
     }
 }
 
@@ -328,12 +327,12 @@ impl Dropped {
 async fn sweep_orphans(eng: &Arc<Engine>) {
     let live = eng.live();
     let now = eng.now();
-    let mine: Vec<Stranger> = eng.lock().gate.snap.strangers.iter().filter(|s| s.ours).cloned().collect();
-    let (lost, mut foreign): (Vec<Stranger>, Vec<Stranger>) = mine.into_iter().partition(|s| eng.dropped.has(&s.hash));
-    {
+    let (lost, foreign): (Vec<Stranger>, Vec<Stranger>) = {
         let st = eng.lock();
+        let (lost, mut foreign): (Vec<Stranger>, Vec<Stranger>) = st.gate.snap.strangers.iter().filter(|s| s.ours).cloned().partition(|s| st.dropped.has(&s.hash));
         foreign.retain(|s| !st.gate.foreign_ok.contains(&s.id));
-    }
+        (lost, foreign)
+    };
     let words = if foreign.is_empty() {
         String::new()
     } else {

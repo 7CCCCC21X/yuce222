@@ -12,7 +12,21 @@ use super::conn::Trip;
 use crate::util::jsonx::{scalar, str_of, wei};
 
 #[derive(Default)]
-pub struct Paper(Mutex<HashMap<String, OrderRow>>);
+struct Desk {
+    rows: HashMap<String, OrderRow>,
+    /// 订单号 → 哈希。
+    ids: HashMap<String, String>,
+}
+
+impl Desk {
+    fn put(&mut self, row: OrderRow) {
+        self.ids.insert(row.id.clone(), row.hash.clone());
+        self.rows.insert(row.hash.clone(), row);
+    }
+}
+
+#[derive(Default)]
+pub struct Paper(Mutex<Desk>);
 
 fn trip() -> Trip {
     let now = Instant::now();
@@ -37,13 +51,13 @@ impl Paper {
             ..Default::default()
         };
         let id = row.id.clone();
-        self.0.lock().insert(hash.clone(), row);
+        self.0.lock().put(row);
         Ok((Placed { id, hash }, trip()))
     }
 
     /// 重启后把账本里还挂着的模拟单放回来。
     pub fn seed(&self, row: OrderRow) {
-        self.0.lock().insert(row.hash.clone(), row);
+        self.0.lock().put(row);
     }
 
     pub fn remove(&self, body: &[u8], by_hash: bool) -> (Removed, Trip) {
@@ -51,10 +65,11 @@ impl Paper {
         let key = if by_hash { "hashes" } else { "ids" };
         let list = v.get(key).or_else(|| v.get("data").and_then(|d| d.get(key))).and_then(Value::as_array).cloned().unwrap_or_default();
         let mut out = Removed::default();
-        let mut rows = self.0.lock();
+        let mut guard = self.0.lock();
+        let desk = &mut *guard;
         for want in list.iter().filter_map(scalar) {
-            let found = rows.values_mut().find(|r| if by_hash { r.hash == want } else { r.id == want });
-            match found.filter(|r| r.status == "OPEN") {
+            let hash = if by_hash { Some(want.to_lowercase()) } else { desk.ids.get(&want).cloned() };
+            match hash.and_then(|h| desk.rows.get_mut(&h)).filter(|r| r.status == "OPEN") {
                 Some(r) => {
                     r.status = "CANCELLED".into();
                     out.removed.push(want);
@@ -66,16 +81,18 @@ impl Paper {
     }
 
     pub fn order(&self, hash: &str) -> Option<OrderRow> {
-        self.0.lock().get(&hash.to_lowercase()).cloned()
+        self.0.lock().rows.get(&hash.to_lowercase()).cloned()
     }
 
     pub fn open(&self, v2: bool) -> Vec<OrderRow> {
-        let mut rows = self.0.lock();
+        let mut guard = self.0.lock();
+        let desk = &mut *guard;
         // 撤掉的留一阵供核对，太多时清掉
-        if rows.len() > 50_000 {
-            rows.retain(|_, r| r.status == "OPEN");
+        if desk.rows.len() > 50_000 {
+            desk.rows.retain(|_, r| r.status == "OPEN");
+            desk.ids.retain(|_, h| desk.rows.contains_key(h));
         }
-        rows.values().filter(|r| r.status == "OPEN" && r.v2 == v2).cloned().collect()
+        desk.rows.values().filter(|r| r.status == "OPEN" && r.v2 == v2).cloned().collect()
     }
 }
 

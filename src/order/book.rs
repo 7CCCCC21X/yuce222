@@ -39,6 +39,10 @@ struct Row {
     m: Marks,
 }
 
+fn id_mark(v2: bool, id: &str) -> Arc<str> {
+    if v2 { format!("2:{id}").into() } else { id.into() }
+}
+
 /// 一条记录里确认挂着的：（张数, 本金）。
 pub fn open_part(p: &Pair) -> (usize, Usd) {
     let open = p.legs().filter(|(_, l)| l.state == LegState::Open);
@@ -132,8 +136,9 @@ impl Book {
     pub fn by_hash(&self, hash: &str) -> Option<Rid> {
         self.by_hash.get(hash).copied()
     }
-    pub fn by_order_id(&self, id: &str) -> Option<Rid> {
-        self.by_id.get(id).copied()
+    /// 两种协议各有各的订单号，可能碰巧一样，所以要说明是哪一种。
+    pub fn by_order_id(&self, v2: bool, id: &str) -> Option<Rid> {
+        self.by_id.get(&id_mark(v2, id)).copied()
     }
     /// 一场的全部记录（各档、各次）。
     pub fn window(&self, window: &str) -> impl Iterator<Item = (Rid, &Arc<Pair>)> {
@@ -149,7 +154,7 @@ impl Book {
         let mut m = Marks { working: !p.accounted, reserved: p.reserved(), filled: p.filled_any(), ..Default::default() };
         for (_, l) in p.legs() {
             if !l.id.is_empty() {
-                m.ids.push(l.id.as_str().into());
+                m.ids.push(id_mark(p.v2, &l.id));
             }
             if !l.hash.is_empty() {
                 m.hashes.push(l.hash.clone());
@@ -645,6 +650,22 @@ mod tests {
             p.legs_mut().for_each(|(_, l)| l.state = LegState::Rejected);
         };
         assert_eq!(old(&refused), (true, 0));
+    }
+
+    #[test]
+    fn the_two_protocols_number_their_orders_separately() {
+        let mut b = Book::default();
+        let old = b.insert(sample(W, T)).unwrap();
+        let mut p = sample(&format!("{W}#1"), T);
+        p.v2 = true;
+        let new = b.insert(p).unwrap();
+        for id in [old, new] {
+            b.touch(id, |p| p.up.as_mut().unwrap().id = "1017".into());
+        }
+        assert_eq!((b.by_order_id(false, "1017"), b.by_order_id(true, "1017")), (Some(old), Some(new)));
+        b.remove(new, false).unwrap();
+        assert_eq!((b.by_order_id(false, "1017"), b.by_order_id(true, "1017")), (Some(old), None));
+        b.audit().unwrap();
     }
 
     #[test]

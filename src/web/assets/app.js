@@ -331,6 +331,7 @@ const PAGES = {
       return [head("实时延迟监控", h("span", { className: "muted small" }, `本次运行 ${span(o.uptime_s)} 的真实测量，单位毫秒`)), h("div", { className: "stack" },
         h("div", { className: "grid tiles" }, o.focus.map(x => tile(x.stage, x.count ? f(x.p50) : "—", x.count ? `P99 ${f(x.p99)}，最大 ${f(x.max)}，${count(x.count)} 次` : "还没有样本"))),
         card("各阶段", table(["阶段", "归属", ">次数", ">P50", ">P95", ">P99", ">P99.9", ">最大", ">最近", "量的是什么"], o.table.map(x => h("tr", { className: x.count ? "" : "dim" }, td(h("span", { className: "nowrap" }, x.stage)), td(h("span", { className: "tag" }, x.kind)), tdr(count(x.count)), ...["p50", "p95", "p99", "p999", "max", "last"].map(k => tdr(x.count ? f(x[k]) : "—")), td(h("span", { className: "small dim" }, x.hint))))), h("p", { className: "small dim" }, o.note)),
+        card("次数", h("div", { className: "row" }, o.counts.map(([name, n, bad]) => h("span", { className: "tag " + (n && bad ? "bad" : n ? "warn" : "") }, `${name} ${count(n)}`))), h("p", { className: "small dim" }, "本次运行累计。下单结果未知的会按订单哈希核对，不会重新签名再发")),
         card("发布规律", h("p", { className: "muted" }, `进入 24 小时范围到发布：最短 ${sec(sc.lag_min_s)}、中位 ${sec(sc.lag_mid_s)}、最长 ${sec(sc.lag_max_s)}（${sc.lags} 次）；和按周期预计的差中位 ${sec(sc.delta_mid_s)}`), h("p", { className: "small dim" }, `${sc.sprinting ? "正在快速探测。" : ""}已探测 ${count(sc.probed)} 次。${sc.note}`), sc.protocol_skips.length > 0 && h("p", { className: "warned" }, "新协议的场次跳过：" + sc.protocol_skips.map(x => `${x[0]} ${x[1]} 场`).join("、"))))];
     },
   },

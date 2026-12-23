@@ -27,6 +27,11 @@ LogsDirectoryMode=0750
 WorkingDirectory=/var/lib/predict-preopen
 UMask=0077
 LimitNOFILE=65536
+# 内存里有私钥：崩溃时不写转储
+LimitCORE=0
+# 平时用几十到一两百 MB；真出了问题也不连累机器上别的程序
+MemoryHigh=1G
+MemoryMax=1500M
 
 # 收紧权限：只能写自己的数据和日志目录
 NoNewPrivileges=yes
