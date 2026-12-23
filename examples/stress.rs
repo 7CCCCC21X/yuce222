@@ -6,6 +6,7 @@
 //!   listing    全部卡同时发布，量发现到双边挂上
 //!   pause N    约 N 张挂单一次全部撤掉，先不限额、再按官方限额
 //!   quiet S    挂满后静置 S 秒，看 CPU 和内存
+//!   ledger 文件   跑一小会儿，把账本存成文件（给原项目的代码读，验证能退回去）
 //!   soak S [倍速] [种子]   加速长跑 S 秒：随机成交、随机故障、中途杀进程，结束时逐单核对
 
 #[path = "../tests/common/mod.rs"]
@@ -85,6 +86,7 @@ fn main() {
             pause(n, true);
         }
         Some("quiet") => quiet(n as u64),
+        Some("ledger") => ledger(args.get(1).expect("写上文件名")),
         Some("soak") => {
             let num = |i: usize, d: u64| args.get(i).and_then(|x| x.parse().ok()).unwrap_or(d);
             soak(n as u64, num(2, 200) as f64, num(3, 1));
@@ -247,6 +249,24 @@ fn quiet(secs: u64) {
     let (cpu, mem, t) = (cpu_seconds(), memory_mb(), Instant::now());
     std::thread::sleep(Duration::from_secs(secs));
     println!("{} 张挂着，{secs} 秒：CPU 平均 {:.1}%（含模拟交易所），内存 {mem:.0} → {:.0} MB，任务 {} 个", r.sim.open().len(), (cpu_seconds() - cpu) / t.elapsed().as_secs_f64() * 100.0, memory_mb(), r.eng().tasks_running());
+}
+
+/// 写一份有挂着的、撤掉的、成交的、结清的账本。
+fn ledger(to: &str) {
+    let e = env(&[("PREOPEN_MARKETS", "btc5,eth5"), ("PREOPEN_LEVELS", "48x20,47x30"), ("PREOPEN_AHEAD_MINUTES", "60")]);
+    let mut r = Rig::new(Opts { at: NOON, speed: 120.0, lag_ms: 3_000, ahead_min: 60, env: e });
+    let mut life = Life::new(3, 4, 0);
+    r.wait("有结清的成交", 60, || {
+        life.step(&r.sim);
+        std::thread::sleep(Duration::from_millis(20));
+        r.pairs().iter().filter(|p| p.accounted && p.filled_any()).count() >= 12
+    });
+    let now = r.clock.now_ms();
+    r.stop();
+    let _ = std::fs::remove_file(to);
+    let from = rusqlite::Connection::open(r.dir.path().join("preopen.sqlite3")).unwrap();
+    from.execute("VACUUM INTO ?1", [to]).unwrap();
+    println!("{now}");
 }
 
 /// 加速长跑：随机成交和故障、中途被杀三次；最后停止新挂、等全部结清，逐单和交易所核对。

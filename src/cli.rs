@@ -255,8 +255,15 @@ fn by_preopen(wallet: &Wallet, r: &OrderRow) -> bool {
     (0..16).any(|l| (0..8).any(|a| salt(chain, wallet.maker_lower(), &r.market_id, &r.token, r.expires, price, &text, l, a) == want))
 }
 
+/// 交接的事只和真实账本有关，不管现在是不是模拟运行。
+fn real(env: &Env) -> Env {
+    let mut env = env.clone();
+    env.insert("DRY_RUN".into(), "false".into());
+    env
+}
+
 pub fn handover_check(env: &Env) -> Done {
-    let c = effective(env);
+    let c = effective(&real(env));
     let known: HashSet<String> = match open_ledger(&c.db).and_then(|d| records(&d)) {
         Ok((rows, _)) => rows.iter().flat_map(|p| p.legs().flat_map(|(_, l)| [l.hash.to_string(), l.api_hash.clone()]).collect::<Vec<_>>()).collect(),
         Err(_) => HashSet::new(),
@@ -341,8 +348,12 @@ fn own_copy(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
 }
 
 pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> Done {
+    let env = &real(env);
     let c = Config::load(env);
-    let to = c.db.clone();
+    let to = if rehearse { c.db.with_extension("rehearsal.sqlite3") } else { c.db.clone() };
+    if rehearse {
+        let _ = std::fs::remove_file(&to); // 演练的文件每次重来
+    }
     if from.canonicalize().ok() == to.canonicalize().ok() && to.exists() {
         return Err("新旧账本是同一个文件：本程序要用自己的一份，请把 PREOPEN_DB 或 DATA_DIR 指到别处".into());
     }
@@ -398,7 +409,7 @@ pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> 
         println!("    {slug}：{why}");
     }
     if rehearse {
-        println!("这是演练：旧机器人还在运行，正式切换时要停掉它之后重新迁移一次。");
+        println!("这是演练，写在单独的文件里，不影响正式切换。正式切换时先停掉旧机器人，再不带 --rehearse 迁移一次。");
     }
     println!("旧账本没有任何改动。");
     Ok(())
@@ -539,8 +550,18 @@ mod tests {
         let mut env = Env::new();
         env.insert("DATA_DIR".into(), dir.path().join("new").display().to_string());
         env.insert("DRY_RUN".into(), "false".into());
-        migrate(&env, &old, Some(&state), false).unwrap();
+        let untouched: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|f| (f.file_name(), std::fs::read(f.path()).unwrap_or_default())).collect();
+        // 演练写在单独的文件里，可以反复做
+        migrate(&env, &old, Some(&state), true).unwrap();
+        migrate(&env, &old, Some(&state), true).unwrap();
         let to = Config::load(&env).db;
+        assert!(!to.exists() && to.with_extension("rehearsal.sqlite3").exists());
+        migrate(&env, &old, Some(&state), false).unwrap();
+        for (name, body) in &untouched {
+            let at = dir.path().join(name);
+            assert!(!at.is_file() || std::fs::read(&at).unwrap() == *body, "旧文件一个字节都没变：{name:?}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), untouched.len() + 1, "旧目录里没有多出锁文件，只有新程序自己的目录");
         let (_, loaded) = Store::open(&to, crate::config::DbSync::Full, Clock::system(), Arc::default()).unwrap();
         assert_eq!((loaded.pairs.len(), loaded.unreadable.len()), (3, 1));
         assert_eq!(loaded.settings["loss_stop"]["line"], 50.0);
