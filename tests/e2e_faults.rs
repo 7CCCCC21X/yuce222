@@ -248,3 +248,129 @@ fn a_withdrawn_moment_never_makes_the_next_one_early() {
     assert_eq!(r.eng().metrics.counted(Count::CancelEarly), 0);
     assert!(r.pairs().iter().any(|p| p.phase == Phase::Active));
 }
+
+// --- 审查查出来的 P1 --------------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_full_budget_never_stops_the_market_checks() {
+    // 资金只够挂几场，其余一两百场都停放着等钱：市场出问题照样要撤
+    let e = env(&[("PREOPEN_MAX_OPEN_USD", "60"), ("PREOPEN_AHEAD_MINUTES", "1440")]);
+    let r = Rig::new(Opts { at: NOON + 10_000, speed: 30.0, lag_ms: 3_000, ahead_min: 1440, env: e });
+    r.wait("钱挂满了，其余停放着", 30, || r.sim.open().len() >= 10 && r.eng().queue.status().parked > 200);
+    let start = NOON + 20 * MIN;
+    let s = slug(start);
+    r.wait("最近几场挂着", 10, || r.sim.open_on(&s).len() == 2);
+    r.sim.set_market(&s, "PAUSED", "OPEN");
+    r.wait("市场暂停了，撤掉", 20, || r.sim.open_on(&s).is_empty());
+    assert!(r.pair(&s).unwrap().reason.contains("市场状态"));
+    // 过了截止的候选不会一直占着位置
+    let waiting = |start: i64| r.eng().queue.has(&slug(start));
+    let far = (0..12).map(|i| NOON + (30 + i * 5) * MIN).filter(|s| waiting(*s)).collect::<Vec<_>>();
+    assert!(!far.is_empty());
+    r.until(NOON + 32 * MIN);
+    assert!(far.iter().filter(|s| **s - r.clock.now_ms() < 2 * MIN).all(|s| !waiting(*s)));
+}
+
+#[test]
+fn orders_are_watched_even_when_the_balance_cannot_be_read() {
+    let r = rig(20.0, &[]);
+    r.wait("都挂上", 20, || r.sim.open().len() >= 10 && r.eng().lock().gate.snap.done > 0);
+    // 链节点全都读不到余额，这时一边被交易所作废
+    r.sim.st.lock().chain_down = true;
+    r.wait("快照失败", 20, || r.eng().lock().gate.snap.at == 0);
+    let s = slug(NOON + 25 * MIN);
+    {
+        let mut st = r.sim.st.lock();
+        let up = r.pair(&s).unwrap().up.as_ref().unwrap().hash.to_string();
+        let o = st.orders.get_mut(&up).unwrap();
+        (o.status, o.reason) = ("INVALIDATED".into(), "insufficient balance".into());
+    }
+    r.wait("另一边马上撤掉，不留单边", 20, || r.sim.open_on(&s).is_empty());
+    assert!(r.eng().hold().is_some_and(|w| w.contains("快照")), "余额不知道，不挂新的");
+}
+
+#[test]
+fn a_node_that_only_says_it_is_busy_is_passed_over() {
+    // 第一个节点永远回“超过限额”，第二个是好的
+    let mut r = Rig::prepare(Opts { at: NOON + 10_000, speed: 20.0, lag_ms: 3_000, ahead_min: 30, env: env(&[("PREOPEN_AHEAD_MINUTES", "30")]) });
+    let good = r.env["BSC_RPC_URL"].clone();
+    r.env.insert("BSC_RPC_URL".into(), format!("{good}/limited,{good}"));
+    r.start();
+    r.wait("余额读得到，照常挂单", 20, || r.sim.open().len() >= 8);
+}
+
+#[test]
+fn an_order_the_ledger_gave_up_on_is_taken_back() {
+    let r = rig(20.0, &[]);
+    r.wait("都挂上", 20, || r.sim.open().len() >= 10);
+    let s = slug(NOON + 30 * MIN);
+    r.wait("这场也挂上", 10, || r.pair(&s).is_some_and(|p| p.placed_ms > 0));
+    // 账本以为它们没成交就了结了（比如以前的版本记错了），其实还挂着
+    let now = r.clock.now_ms();
+    {
+        let eng = r.eng();
+        let mut st = eng.lock();
+        let id = st.book.find(&s).unwrap();
+        st.book.edit(id, |p| {
+            p.legs_mut().for_each(|(_, l)| (l.state, l.gone_ms) = (LegState::Final, now));
+            (p.phase, p.accounted, p.accounted_day) = (Phase::Closed, true, "2026-12-23".into());
+        });
+    }
+    r.wait("认出来并撤掉", 30, || r.sim.orders_on(&s).iter().filter(|o| o.status == "CANCELLED").count() >= 2);
+    assert!(r.eng().notes.recent(20).iter().any(|n| n.text.contains("却还挂着")));
+    r.pass(10_000);
+    assert!(r.sim.open_on(&s).len() <= 2, "最多只剩重新挂的那一对");
+}
+
+#[test]
+fn a_setting_that_was_not_saved_never_shows_up_later() {
+    let mut r = rig(20.0, &[]);
+    r.wait("都挂上", 20, || r.sim.open().len() >= 8);
+    let change = [("PREOPEN_SHARES".to_string(), Some("50".to_string()))].into();
+    r.eng().store.break_writes(true);
+    let said = r.block(r.app().control.apply(&change, "测试")).unwrap_err();
+    assert!(said.contains("没有生效") || said.contains("保存不了"), "{said}");
+    r.eng().store.break_writes(false);
+    r.wait("写回去了", 20, || r.eng().store.backlog() == 0 && !r.eng().store.is_failing());
+    r.restart();
+    assert!(r.app().control.saved().is_empty(), "{:?}", r.app().control.saved());
+    r.pass(30_000);
+    assert!(r.pairs().iter().all(|p| p.shares == preopen::util::num::Shares::whole(10)));
+}
+
+#[test]
+fn a_gap_in_the_listings_is_looked_past() {
+    // 中间 40 分钟的场次从来不发布，之后的照常
+    let mut r = Rig::prepare(Opts { at: NOON + 10_000, speed: 60.0, lag_ms: 3_000, ahead_min: 30, env: env(&[("PREOPEN_AHEAD_MINUTES", "30")]) });
+    let gap = (NOON + 35 * MIN, NOON + 75 * MIN);
+    r.sim.st.lock().never_listed = gap;
+    r.start();
+    r.wait("前面的都挂上", 20, || r.sim.open().len() >= 10);
+    // 缺口过后的第一场，在 NOON+45 分发布；不能等到缺口快过完才看见
+    r.until(NOON + 53 * MIN);
+    assert!(!r.sim.open_on(&slug(gap.1)).is_empty(), "缺口后面的场次没挂上：{}", r.describe());
+}
+
+#[test]
+fn old_fills_leave_memory_but_not_the_books() {
+    let r = rig(60.0, &[]);
+    let start = NOON + 10 * MIN;
+    let s = slug(start);
+    r.wait("这一场挂上", 20, || r.sim.open_on(&s).len() == 2);
+    assert_eq!(r.sim.fill(&s, 1, 10), 1);
+    r.until(start + 5 * MIN);
+    r.sim.resolve(&s, 1);
+    r.wait("结算", 30, || r.pair(&s).is_some_and(|p| p.accounted));
+    let (p, later) = (r.pair(&s).unwrap(), r.clock.now_ms() + 8 * 24 * 60 * MIN);
+    r.block(preopen::settlement::archive(&r.eng(), later));
+    assert!(r.pair(&s).is_none(), "八天后移出内存");
+    let eng = r.eng();
+    let rows = r.block(preopen::review::rows_between(&eng, "", "")).unwrap();
+    let same: Vec<_> = rows.iter().filter(|x| x.window == p.window).map(|x| (x.slug.clone(), x.pnl, x.accounted)).collect();
+    assert!(rows.iter().any(|x| x.slug == p.slug && x.pnl == p.pnl), "复盘照样看得到，数字不变：{} 条，这一场 {same:?}，原来 {}", rows.len(), p.pnl);
+    let old = r.block(eng.store.history(0, i64::MAX)).unwrap();
+    assert!(old.iter().any(|x| x.slug == p.slug && x.pnl == p.pnl && x.result == p.result));
+    // 赢的那场还没领：领取时仍认得它
+    let known = r.block(eng.store.history_markets(vec![p.market_id.to_string(), "999".into()])).unwrap();
+    assert_eq!(known.len(), 1);
+}

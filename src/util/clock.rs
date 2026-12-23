@@ -17,6 +17,8 @@ struct Inner {
     base: Instant,
     /// 锚点时刻的 UTC 微秒；[`Clock::discipline`] 会微调它。
     base_us: AtomicI64,
+    /// 本机时间比服务器慢时，另外往前拨这么多微秒；从不往后拨，撤单只会早不会晚。
+    bias_us: AtomicI64,
     speed: f64,
     simulated: bool,
     /// 连续几次读到大跳变。
@@ -41,6 +43,10 @@ struct ServerOffset {
 
 /// 超过这么多就算跳变。
 const JUMP_US: i64 = 500_000;
+/// 比服务器慢这么多才往前拨：估计本身有几十毫秒的误差。
+const SLOW_US: i64 = 250_000;
+/// 差得比这还多就不跟了：更像是对方的时间不对，只提醒。
+const TRUST_US: i64 = 60_000_000;
 /// 服务器时间差每这么久重新估一次。
 const SERVER_PERIOD_US: i64 = 600_000_000;
 
@@ -63,6 +69,7 @@ impl Clock {
         Clock(Arc::new(Inner {
             base: Instant::now(),
             base_us: AtomicI64::new(us),
+            bias_us: AtomicI64::new(0),
             speed,
             simulated,
             jumps: AtomicU32::new(0),
@@ -86,7 +93,7 @@ impl Clock {
 
     /// 某个单调时刻对应的 UTC 微秒。
     pub fn at(&self, t: Instant) -> i64 {
-        let base = self.0.base_us.load(Ordering::Relaxed);
+        let base = self.0.base_us.load(Ordering::Relaxed) + self.0.bias_us.load(Ordering::Relaxed);
         let elapsed = match t.checked_duration_since(self.0.base) {
             Some(d) => d.as_nanos() as i64,
             None => -(self.0.base.duration_since(t).as_nanos() as i64),
@@ -100,7 +107,7 @@ impl Clock {
 
     /// 时钟走到 `utc_us` 时的单调时刻；已经过去的返回现在之前的时刻（最早到启动锚点）。
     pub fn instant_at(&self, utc_us: i64) -> Instant {
-        let delta = utc_us - self.0.base_us.load(Ordering::Relaxed);
+        let delta = utc_us - self.0.base_us.load(Ordering::Relaxed) - self.0.bias_us.load(Ordering::Relaxed);
         if delta <= 0 {
             return self.0.base;
         }
@@ -155,7 +162,7 @@ impl Clock {
     }
 
     fn follow(&self, system: i64) -> Option<i64> {
-        let diff = system - self.now_us();
+        let diff = system - (self.now_us() - self.0.bias_us.load(Ordering::Relaxed));
         self.0.last_diff_us.store(diff, Ordering::Relaxed);
         if diff.abs() < JUMP_US {
             self.0.jumps.store(0, Ordering::Relaxed);
@@ -169,9 +176,42 @@ impl Clock {
         self.0.stepped.fetch_add(1, Ordering::Relaxed);
         self.0.base_us.fetch_add(diff, Ordering::Relaxed);
         // 本机时间变了，之前估的服务器时间差作废
-        let mut s = self.0.server.lock();
-        *s = ServerOffset { low: i64::MIN, high: i64::MAX, samples: 0, since_us: self.now_us(), settled: None };
+        self.forget_server();
         Some(diff)
+    }
+
+    fn forget_server(&self) {
+        *self.0.server.lock() = ServerOffset { low: i64::MIN, high: i64::MAX, samples: 0, since_us: self.now_us(), settled: None };
+    }
+
+    /// 本机时间确实比服务器慢时跟着往前拨（校时好了再退回来）。返回拨动后的总量（微秒）；没有变动返回 None。
+    pub fn follow_server(&self) -> Option<i64> {
+        let (low, high) = {
+            let s = self.0.server.lock();
+            if s.samples < 20 {
+                return None;
+            }
+            (s.low, s.high)
+        };
+        let bias = self.0.bias_us.load(Ordering::Relaxed);
+        let next = if low > SLOW_US {
+            bias + low
+        } else if bias > 0 && high < -SLOW_US {
+            (bias + high).max(0)
+        } else {
+            return None;
+        };
+        if next > TRUST_US {
+            return None;
+        }
+        self.0.bias_us.store(next, Ordering::Relaxed);
+        self.forget_server();
+        Some(next)
+    }
+
+    /// 为了不比服务器慢，往前拨了多少毫秒。
+    pub fn bias_ms(&self) -> i64 {
+        self.0.bias_us.load(Ordering::Relaxed) / 1000
     }
 
     pub fn steps(&self) -> u64 {
@@ -265,6 +305,34 @@ mod tests {
         }
         let (low, high) = c.server_offset_ms().unwrap();
         assert!(low <= 300 && 300 <= high && high - low <= 60, "{low}..{high}");
+    }
+
+    #[test]
+    fn a_slow_clock_catches_up_with_the_server_and_never_falls_back_behind() {
+        let c = Clock::build(system_us(), 1.0, false);
+        // 对方比本机快 `ahead`；应答里只有整秒
+        let hear = |ahead: i64| {
+            for i in 0..60i64 {
+                let at = c.now_us() + i * 137_000;
+                c.note_server_date((at + 10_000 + ahead).div_euclid(1_000_000) * 1000, at, at + 20_000);
+            }
+        };
+        let system = |c: &Clock| c.now_us() - system_us();
+        hear(4_000_000);
+        let moved = c.follow_server().expect("慢了四秒要跟上");
+        assert!((3_900_000..4_010_000).contains(&moved) && (system(&c) - moved).abs() < 5_000, "{moved}");
+        assert_eq!(c.follow(system_us()), None);
+        assert!((system(&c) - moved).abs() < 5_000, "跟随本机时间时不会把这一段抹掉");
+        hear(0);
+        assert_eq!(c.follow_server(), None);
+        // 本机校时好了，拨多了的退回来；但不会退到比本机还慢
+        hear(-9_000_000);
+        assert_eq!(c.follow_server(), Some(0));
+        hear(-9_000_000);
+        assert_eq!(c.follow_server(), None, "本机快不用管：只会早撤");
+        // 差得离谱的不信
+        hear(3_600_000_000);
+        assert_eq!(c.follow_server(), None);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::backup::Backup;
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::util::time::{beijing, stamp};
@@ -13,7 +13,16 @@ pub fn stem_of(db: &Path) -> String {
     db.file_stem().and_then(|s| s.to_str()).unwrap_or("preopen").to_string()
 }
 
-/// 在线备份：分小批拷贝，不挡写入。先写临时文件，检查通过再改名。
+/// 只读地打开一个账本。
+pub fn open(path: &Path) -> Result<Connection, String> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let c = Connection::open_with_flags(path, flags).map_err(|e| format!("{} 打不开：{e}", path.display()))?;
+    let _ = c.busy_timeout(Duration::from_secs(5));
+    Ok(c)
+}
+
+/// 在线备份：在一个只读快照里一口气拷完，不挡写入（分批拷的话，期间每写一次都会从头再来）。
+/// 先写临时文件，检查通过再改名。
 pub fn backup(from: &Connection, dir: &Path, stem: &str, now_ms: i64, tag: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("建不了备份目录 {}：{e}", dir.display()))?;
     let day = beijing(now_ms).date;
@@ -22,7 +31,14 @@ pub fn backup(from: &Connection, dir: &Path, stem: &str, now_ms: i64, tag: &str)
     let (temp, path) = (dir.join(format!(".{name}.tmp")), dir.join(name));
     let done = (|| {
         let mut to = Connection::open(&temp)?;
-        Backup::new(from, &mut to)?.run_to_completion(256, Duration::from_millis(2), None)?;
+        let b = Backup::new(from, &mut to)?;
+        for _ in 0..50 {
+            match b.step(-1)? {
+                StepResult::Done => break,
+                _ => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        drop(b);
         to.pragma_update(None, "journal_mode", "DELETE")?;
         check(&to)
     })();

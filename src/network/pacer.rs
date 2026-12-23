@@ -925,6 +925,7 @@ mod tests {
         // 对方慢了几秒才回：它写的剩余次数没算后面已经发出的
         let b = Budget::new(Clock::simulated(1_000_000, 1.0), Limits { base: 0, ..limits() });
         let first = b.try_take(Which::Trade, Group::OrderRead, Class::Normal).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
         for _ in 0..30 {
             b.try_take(Which::Trade, Group::OrderRead, Class::Normal).unwrap();
         }

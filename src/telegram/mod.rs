@@ -130,7 +130,7 @@ impl Bot {
 
     // --- 命令 -------------------------------------------------------------------------------------------------
 
-    fn run_command(&self, text: &str) -> Reply {
+    async fn run_command(&self, text: &str) -> Reply {
         let mut words = text.split_whitespace();
         let first = words.next().unwrap_or("").split('@').next().unwrap_or("").to_lowercase();
         let rest: Vec<String> = words.map(str::to_string).collect();
@@ -145,7 +145,7 @@ impl Bot {
             "/check" | "体检" => self.check().into(),
             "/orders" | "挂单" => self.orders().into(),
             "/fills" | "成交" => self.fills().into(),
-            "/pnl" | "/profit" | "盈亏" => self.pnl().into(),
+            "/pnl" | "/profit" | "盈亏" => self.pnl().await.into(),
             "/risk" | "风控" => self.risk().into(),
             "/latency" | "延迟" => self.latency().into(),
             "/limits" | "额度" => self.limits().into(),
@@ -302,11 +302,14 @@ impl Bot {
         if rows.is_empty() { "还没有成交。".into() } else { format!("最近成交：\n{}", rows.join("\n")) }
     }
 
-    fn pnl(&self) -> String {
+    async fn pnl(&self) -> String {
         let eng = &self.control.eng;
-        let rows: Vec<_> = eng.lock().book.filled().map(|x| x.1.clone()).collect();
         let now = eng.now();
         let day = |back: i64| beijing(now).date.add(-back as i32).to_string();
+        let rows = match review::rows_between(eng, &day(29), &day(0)).await {
+            Ok(r) => r,
+            Err(e) => return format!("历史记录没读出来：{e}"),
+        };
         let sum = |first: String, last: String| review::build(&rows, &Archived::new(), &Filter { first, last, ..Default::default() }).total;
         let line = |name: &str, l: review::Line| format!("{name}：{}（{} 场成交，赢 {} 输 {}，返佣预估 ${:.2}）", dollars(l.pnl), l.filled_windows, l.wins, l.losses, l.rebate);
         let cards = eng.lock().book.day_pnl_by_card(&day(0));
@@ -411,7 +414,7 @@ impl Bot {
                 return;
             }
             if let Some(text) = m.get("text").and_then(Value::as_str) {
-                self.answer(self.run_command(text)).await;
+                self.answer(self.run_command(text).await).await;
             }
         } else if let Some(q) = u.get("callback_query") {
             let id = q.get("id").and_then(Value::as_str).unwrap_or("").to_string();

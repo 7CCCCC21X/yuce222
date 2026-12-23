@@ -141,8 +141,9 @@ pub struct Gate {
     /// 账户未就绪的原因；空 = 就绪。
     pub not_ready: String,
     pub snap: Snap,
-    /// 最近一次快照里的订单号。
+    /// 最近一次读到的挂单名单，和它从什么时候开始读的（余额没读到时名单照样算数）。
     pub listed: HashSet<String>,
+    pub listed_at: i64,
     /// 学到成交的时刻和花掉的钱。
     pub spent: VecDeque<(i64, Usd)>,
 }
@@ -228,7 +229,13 @@ impl Judge<'_> {
         let today = self.today();
         let pnl = self.book.day_pnl(&today);
         if let Some(k) = self.gate.kill.as_ref().filter(|k| k.day == today) {
-            return Some(format!("账户日亏损停机：{} 已结算 {}，到了停机线 {}", hm(k.at), usd_signed(k.pnl), usd_short(k.line)));
+            return Some(format!(
+                "账户日亏损停机：{} 已结算 {}，到了停机线 {}。要今天继续，把停机线改到大于 {} 或改成 0；不改的话北京时间 0 点自动恢复",
+                hm(k.at),
+                usd_signed(k.pnl),
+                usd_short(k.line),
+                usd_short(k.line.max(-pnl))
+            ));
         }
         if !c.max_daily_loss.is_zero() && pnl <= -c.max_daily_loss {
             return Some(format!("已达到账户日亏损停机线 {}", usd_short(c.max_daily_loss)));
@@ -386,9 +393,13 @@ impl Judge<'_> {
 }
 
 impl Gate {
-    /// 账户日亏损停机：触发后当天有效，重启也不解除；人工恢复后再亏满一条线才再停。
+    /// 账户日亏损停机：触发后当天有效，重启也不解除；把线改大、改成 0，或者到了第二天才解除。
     pub fn check_kill(&mut self, book: &Book, live: &Live, now: i64) -> StopNews {
         let (mut news, today, line) = (StopNews::default(), beijing_day(now), live.config.max_daily_loss);
+        if self.kill.as_ref().is_some_and(|k| k.day != today) {
+            self.kill = None;
+            news.changed = true;
+        }
         let pnl = book.day_pnl(&today);
         let rec = self.kill.as_ref().filter(|k| k.day == today);
         let (lift, trip) = over_line(rec, line, pnl);

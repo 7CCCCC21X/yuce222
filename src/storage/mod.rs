@@ -8,7 +8,7 @@
 pub mod backup;
 pub mod lock;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -34,15 +34,19 @@ type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 struct Pending {
     rows: HashMap<Arc<str>, Option<Arc<Pair>>>,
     settings: BTreeMap<String, Option<String>>,
-    /// 移进归档：（记录, …）。
+    /// 移进归档的：没成交的，只留条数，30 天后清掉。
     archive: Vec<Arc<Pair>>,
+    /// 移进历史的：有成交或有备注的，一直留着，复盘时再读。
+    history: Vec<Arc<Pair>>,
     waiters: Vec<oneshot::Sender<Result<(), String>>>,
     stop: bool,
+    /// 写失败正在等的话，不等了，马上再试（测试用）。
+    again: bool,
 }
 
 impl Pending {
     fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.settings.is_empty() && self.archive.is_empty() && self.waiters.is_empty()
+        self.rows.is_empty() && self.settings.is_empty() && self.archive.is_empty() && self.history.is_empty() && self.waiters.is_empty()
     }
 }
 
@@ -89,7 +93,10 @@ fn open(path: &Path, sync: DbSync) -> rusqlite::Result<Connection> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS pairs (slug TEXT PRIMARY KEY, body TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, body TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS archive (slug TEXT PRIMARY KEY, body TEXT NOT NULL);",
+         CREATE TABLE IF NOT EXISTS archive (slug TEXT PRIMARY KEY, body TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS history (slug TEXT PRIMARY KEY, start INTEGER NOT NULL, market TEXT NOT NULL, body TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS history_start ON history(start);
+         CREATE INDEX IF NOT EXISTS history_market ON history(market);",
     )?;
     conn.set_prepared_statement_cache_capacity(32);
     Ok(conn)
@@ -111,6 +118,15 @@ fn write(conn: &mut Connection, p: &Pending) -> rusqlite::Result<()> {
             let mut arch = tx.prepare_cached("INSERT INTO archive VALUES (?1,?2) ON CONFLICT(slug) DO UPDATE SET body=excluded.body")?;
             for pair in &p.archive {
                 arch.execute(params![&*pair.slug, pair.to_json()])?;
+                del.execute(params![&*pair.slug])?;
+            }
+        }
+        if !p.history.is_empty() {
+            let mut old = tx.prepare_cached(
+                "INSERT INTO history VALUES (?1,?2,?3,?4) ON CONFLICT(slug) DO UPDATE SET start=excluded.start, market=excluded.market, body=excluded.body",
+            )?;
+            for pair in &p.history {
+                old.execute(params![&*pair.slug, pair.start_ms, &*pair.market_id, pair.to_json()])?;
                 del.execute(params![&*pair.slug])?;
             }
         }
@@ -194,6 +210,15 @@ impl Store {
         self.0.wake.notify_one();
     }
 
+    /// 几条记录同时改键：删旧键和写新键在同一个事务里，中途被杀也不会只剩一半。
+    pub fn swap(&self, gone: Vec<Arc<str>>, pairs: Vec<Arc<Pair>>) {
+        let mut p = self.0.pending.lock();
+        p.rows.extend(gone.into_iter().map(|k| (k, None)));
+        p.rows.extend(pairs.into_iter().map(|x| (x.slug.clone(), Some(x))));
+        drop(p);
+        self.0.wake.notify_one();
+    }
+
     /// 写入并等到提交成功：发单前用。返回错误时这条改动不会再写（由调用方把记录撤回）。
     pub fn commit(&self, pair: Arc<Pair>) -> oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = oneshot::channel();
@@ -219,15 +244,42 @@ impl Store {
         self.0.wake.notify_one();
     }
 
-    /// 移进归档表（同一个事务里从工作表删掉）。
-    pub fn archive(&self, pairs: Vec<Arc<Pair>>) {
+    /// 移出工作表（同一个事务里从工作表删掉）：没成交的进归档，其余的进历史。
+    pub fn retire(&self, archive: Vec<Arc<Pair>>, history: Vec<Arc<Pair>>) {
         let mut p = self.0.pending.lock();
-        for pair in &pairs {
+        for pair in archive.iter().chain(&history) {
             p.rows.remove(&pair.slug);
         }
-        p.archive.extend(pairs);
+        p.archive.extend(archive);
+        p.history.extend(history);
         drop(p);
         self.0.wake.notify_one();
+    }
+
+    /// 历史里开场时刻在 [from, to) 的记录。
+    pub async fn history(&self, from: i64, to: i64) -> Result<Vec<Arc<Pair>>, String> {
+        let rows = self.read(move |c| {
+            let mut q = c.prepare("SELECT slug, body FROM history WHERE start >= ?1 AND start < ?2")?;
+            // 读到一半出错要报出来，不能悄悄只给一部分
+            let rows = q.query_map([from, to], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.iter().filter_map(|(slug, body)| Pair::from_json(slug, body).ok()).map(Arc::new).collect())
+        });
+        rows.await.map_err(|_| "读线程已停止".to_string())?
+    }
+
+    /// 这些市场里，哪些在历史里有记录。
+    pub async fn history_markets(&self, ids: Vec<String>) -> Result<HashSet<String>, String> {
+        let known = self.read(move |c| {
+            let mut q = c.prepare("SELECT 1 FROM history WHERE market = ?1 LIMIT 1")?;
+            let mut out = HashSet::new();
+            for id in ids {
+                if q.exists([&id])? {
+                    out.insert(id);
+                }
+            }
+            Ok(out)
+        });
+        known.await.map_err(|_| "读线程已停止".to_string())?
     }
 
     /// 在读线程上查询，不影响写入。
@@ -261,7 +313,7 @@ impl Store {
     /// 等着写的改动数。
     pub fn backlog(&self) -> usize {
         let p = self.0.pending.lock();
-        p.rows.len() + p.settings.len() + p.archive.len()
+        p.rows.len() + p.settings.len() + p.archive.len() + p.history.len()
     }
 
     pub fn commits(&self) -> u64 {
@@ -279,12 +331,14 @@ impl Store {
     #[doc(hidden)]
     pub fn limit_pages(&self, pages: u32) {
         self.0.pages.store(pages, Ordering::Relaxed);
+        self.0.pending.lock().again = true;
         self.0.wake.notify_one();
     }
 
     #[doc(hidden)]
     pub fn break_writes(&self, broken: bool) {
         self.0.broken.store(broken, Ordering::Relaxed);
+        self.0.pending.lock().again = true;
         self.0.wake.notify_one();
     }
 }
@@ -344,6 +398,9 @@ fn writer(s: Arc<Shared>, mut conn: Connection, sync: DbSync) {
                     let mut old = batch.archive;
                     old.append(&mut p.archive);
                     p.archive = old;
+                    let mut old = batch.history;
+                    old.append(&mut p.history);
+                    p.history = old;
                 }
                 batch.waiters.into_iter().for_each(|w| drop(w.send(Err(e.clone()))));
                 if batch.stop {
@@ -355,9 +412,13 @@ fn writer(s: Arc<Shared>, mut conn: Connection, sync: DbSync) {
                     conn = c;
                     let _ = conn.busy_timeout(Duration::from_millis(50));
                 }
+                // 等够了再试：期间来的新改动先攒着，不能每来一条就把全部欠账重写一遍。
+                // 有人等着提交的（发单前、改设置）马上回他“写不进”，不让他干等
+                let until = Instant::now() + s.clock.real(pause);
                 let mut p = s.pending.lock();
-                if !p.stop {
-                    let _ = s.wake.wait_for(&mut p, s.clock.real(pause));
+                while !p.stop && !p.again && !s.wake.wait_until(&mut p, until).timed_out() {
+                    let waiting = std::mem::take(&mut p.waiters);
+                    waiting.into_iter().for_each(|w| drop(w.send(Err(e.clone()))));
                 }
                 pause = (pause * 2).min(RETRY_MAX);
             }
@@ -511,11 +572,29 @@ mod tests {
         let (s, _) = store(&path);
         let p = Arc::new(sample("btc-updown-5m-1798048800", 1_798_048_800_000));
         s.put(p.clone());
-        s.archive(vec![p]);
+        s.retire(vec![p], vec![]);
         s.flush().blocking_recv().unwrap().unwrap();
         s.stop();
         let (_, l) = store(&path);
         assert_eq!((l.pairs.len(), l.archived), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn history_is_there_as_soon_as_it_is_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _) = store(&dir.path().join("x.sqlite3"));
+        for i in 0..300i64 {
+            let start = 1_798_048_800_000 + i * 300_000;
+            let p = Arc::new(sample(&format!("btc-updown-5m-{}", start / 1000), start));
+            s.put(p.clone());
+            s.retire(vec![], vec![p.clone()]);
+            s.flush().await.unwrap().unwrap();
+            let all = s.history(0, i64::MAX).await.unwrap();
+            assert_eq!(all.len() as i64, i + 1, "第 {i} 次");
+            assert_eq!(s.history(start, start + 1).await.unwrap()[0].slug, p.slug);
+        }
+        let known = s.history_markets(vec![sample("btc-updown-5m-1798048800", 1).market_id.to_string(), "没有".into()]).await.unwrap();
+        assert_eq!(known.len(), 1);
     }
 
     #[test]

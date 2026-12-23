@@ -328,6 +328,12 @@ async fn backup_loop(eng: Arc<Engine>) {
 }
 
 pub async fn backup_now(eng: &Engine, dir: &Path, tag: &str) -> Result<std::path::PathBuf, String> {
-    let (dir, tag, now, stem) = (dir.to_path_buf(), tag.to_string(), eng.now(), stem_of(eng.store.path()));
-    eng.store.on_reader(move |c| crate::storage::backup::backup(c, &dir, &stem, now, &tag)).await.map_err(|_| "读线程已停止".to_string())?
+    // 刚改的先落盘；拷贝用单独的连接和线程，读写线程都不占
+    let _ = eng.store.flush().await;
+    let (dir, tag, now, path) = (dir.to_path_buf(), tag.to_string(), eng.now(), eng.store.path().to_path_buf());
+    let work = move || {
+        let c = crate::storage::backup::open(&path)?;
+        crate::storage::backup::backup(&c, &dir, &stem_of(&path), now, &tag)
+    };
+    tokio::task::spawn_blocking(work).await.map_err(|_| "备份线程出错".to_string())?
 }

@@ -117,6 +117,10 @@ impl Queue {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// 真正在排队、马上能挂的。停放着等钱、等时间的不算：它们可能一等就是一天。
+    pub fn backlog(&self) -> usize {
+        self.0.lock().ready.len()
+    }
 
     pub fn status(&self) -> QueueStatus {
         let q = self.0.lock();
@@ -412,7 +416,10 @@ fn record(live: &Live, c: &Candidate, l: &Listing, d: &Drafts, now: i64) -> Pair
 fn admit(eng: &Engine, st: &State, live: &Live, c: &Candidate) -> Result<u32, Stop> {
     let l = &c.listing;
     let (now, Some(card)) = (eng.now(), l.card) else { return Err(Stop::Finished) };
-    if st.book.at(&c.key).is_some_and(|p| !st.book.supersedable(p, &live.config.preopen, now)) || st.gate.card_stopped(card, l.start) {
+    // 过了新挂截止就不用再等了；按旧档位表保持原样的场次不加档
+    let late = l.start - now < live.config.preopen.timing(card, None).entry_cutoff() * 1000;
+    let held = st.book.at(&c.key).is_some_and(|p| !st.book.supersedable(p, &live.config.preopen, now));
+    if late || held || st.gate.card_stopped(card, l.start) || st.frozen_now(&l.slug) {
         return Err(Stop::Finished);
     }
     let side = c.side_usd();
@@ -641,7 +648,7 @@ fn settle_answer(p: &mut Pair, side: Side, result: Result<(Placed, Trip), ApiErr
 
 /// 两边都有应答之后：从没发出去的删掉；单边的、过了点的马上撤。
 async fn finish(eng: &Arc<Engine>, c: &Candidate, id: Rid, handed: Instant) {
-    let live = eng.live();
+    let live;
     let now = eng.now();
     let mut withdraw: Option<(String, bool)> = None;
     let mut placed = None;
@@ -649,6 +656,8 @@ async fn finish(eng: &Arc<Engine>, c: &Candidate, id: Rid, handed: Instant) {
         let mut guard = eng.lock();
         let st = &mut *guard;
         st.placing.remove(&id);
+        // 从“正在发送”里拿掉之后再看设置：改设置的那一路从此会照顾到它，两边不会都漏
+        live = eng.live();
         let Some(p) = st.book.get(id).cloned() else { return };
         let nothing = p.legs().all(|(_, l)| matches!(l.state, LegState::Prepared | LegState::NotSent) || l.limited);
         if nothing && p.reason.is_empty() {

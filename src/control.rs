@@ -165,7 +165,11 @@ impl Control {
             return Err("账本写不进，设置保存不了；磁盘恢复后再改".into());
         }
         eng.store.set(SAVED, Some(&json!(saved)));
-        eng.store.flush().await.unwrap_or_else(|_| Err("写入线程已停止".into())).map_err(|e| format!("设置没保存成功，没有生效：{e}"))?;
+        if let Err(e) = eng.store.flush().await.unwrap_or_else(|_| Err("写入线程已停止".into())) {
+            // 没写成的改动会留着重试：换回旧的，否则磁盘一恢复就悄悄存进去，下次重启突然生效
+            eng.store.set(SAVED, Some(&json!(self.saved())));
+            return Err(format!("设置没保存成功，没有生效：{e}"));
+        }
         *self.saved.lock() = saved;
         for k in eng.api.keys() {
             k.budget.set_limits(limits_of(&config));
@@ -271,6 +275,9 @@ impl Control {
         let mut lifted = vec![];
         {
             let mut st = eng.lock();
+            // 亏损还在停机线以下：按钮解除不了，说清楚怎么办
+            let (line, today) = (eng.live().config.max_daily_loss, crate::util::time::beijing_day(eng.now()));
+            let over = !line.is_zero() && st.book.day_pnl(&today) <= -line;
             let emergency = st.gate.paused.as_ref().is_some_and(|p| p.emergency);
             if (emergency || st.gate.kill.is_some()) && !confirm {
                 let what = if emergency { "紧急停止" } else { "账户日亏损停机" };
@@ -279,12 +286,19 @@ impl Control {
             if st.gate.paused.take().is_some() {
                 lifted.push(if emergency { "紧急停止" } else { "暂停" });
             }
-            if st.gate.kill.take().is_some() {
+            if over && lifted.is_empty() {
+                drop(st);
+                return Err(eng.blocked().unwrap_or_default());
+            }
+            if !over && st.gate.kill.take().is_some() {
                 lifted.push("账户日亏损停机");
             }
+            // 和内存一起改：另一个人同时按暂停时，不会内存是暂停、磁盘是没暂停
+            eng.store.set("paused", Some(&json!(false)));
+            if !over {
+                eng.store.set("killed", Some(&json!({})));
+            }
         }
-        eng.store.set("paused", Some(&json!(false)));
-        eng.store.set("killed", Some(&json!({})));
         eng.check_stops();
         for b in [&eng.bells.scan, &eng.bells.place, &eng.bells.account] {
             b.notify_one();

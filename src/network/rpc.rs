@@ -180,6 +180,8 @@ impl Chain {
             let node = (start + i) % self.nodes.len();
             match self.rpc_at(node, method, &params).await {
                 Err(e @ ChainError::Failed(_)) => last = e,
+                // 只有合约自己拒绝才是结论；限流、缺数据这些是这个节点的问题，换下一个再问
+                Err(ChainError::Refused { text, said }) if !said.to_lowercase().contains("revert") => last = ChainError::Refused { text, said },
                 done => {
                     self.good.store(node, Ordering::Relaxed);
                     return done;

@@ -118,6 +118,10 @@ pub struct State {
     pub stranger_ids: Vec<String>,
     /// 停用了的接口 Key：登录和登录后的请求都拒绝。
     pub dead_keys: Vec<String>,
+    /// 链节点全都只回“超过限额”。
+    pub chain_down: bool,
+    /// 开场在这段时间里的场次从来不发布。
+    pub never_listed: (i64, i64),
     /// 登录凭证的有效期（毫秒）；0 = 一天。
     pub token_ms: i64,
     /// 这个时刻之前发的凭证作废了。
@@ -277,10 +281,16 @@ impl Sim {
                     let service = hyper::service::service_fn(move |r: Request<Incoming>| {
                         let s = s.clone();
                         async move {
+                            let limited = r.uri().path().contains("limited") || s.st.lock().chain_down;
                             let body = r.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
                             let ask: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                             tokio::time::sleep(Duration::from_millis(s.chain_slow_ms.load(Ordering::Relaxed))).await;
-                            let out = json!({"jsonrpc": "2.0", "id": ask["id"], "result": s.chain(&ask)}).to_string();
+                            let out = if limited {
+                                json!({"jsonrpc": "2.0", "id": ask["id"], "error": {"code": -32005, "message": "limit exceeded"}})
+                            } else {
+                                json!({"jsonrpc": "2.0", "id": ask["id"], "result": s.chain(&ask)})
+                            }
+                            .to_string();
                             Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(out))))
                         }
                     });
@@ -332,6 +342,9 @@ impl Sim {
             return st.markets.get(id).cloned();
         }
         let (card, start) = parse_slug(slug)?;
+        if (st.never_listed.0..st.never_listed.1).contains(&start) {
+            return None;
+        }
         let listed_ms = self.listed(start)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let m = Market {

@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::engine::Engine;
+use crate::network::api::Via;
 use crate::network::pacer::Class;
 use crate::order::pair::{LegState, Pair, Side};
 use crate::util::jsonx::{i64_of, scalar, str_of};
@@ -257,13 +258,23 @@ async fn pass(eng: &Arc<Engine>) -> Result<(), String> {
     let account = eng.wallet.maker_text().to_string();
     let query = format!("signerAddress={account}&executedAfter={start}&executedBefore={end}");
     let mut fills = own_fills(&read(eng, "/v1/orders/matches", &query, 50).await?, &account, false, &HashMap::new());
-    let windows: HashMap<String, String> = {
-        let st = eng.lock();
-        st.book.iter().filter(|(_, p)| p.v2).map(|(_, p)| (p.market_id.to_string(), p.window.to_string())).collect()
-    };
+    let windows: HashMap<String, String> =
+        eng.pick_all(|_, _, p| p.v2.then(|| (p.market_id.to_string(), p.window.to_string()))).into_iter().collect();
     if !windows.is_empty() || eng.live().config.preopen.predict_protocol {
         fills.extend(own_fills(&read(eng, "/v2/orders/matches", &query, 50).await?, &account, true, &windows));
     }
+    let odd = compare(eng, fills, start, end, now);
+    if !odd.is_empty() {
+        let more = reread(eng, odd).await;
+        if more > 0 {
+            eng.notes.tell_every("preopen:reconcile:fixed", 0, format!("✅ 对账：重新读取后补记了 {more} 张单漏掉的成交，盈亏和止损已按它重算"));
+        }
+    }
+    Ok(())
+}
+
+/// 和账本比对，新发现的不一致说一声。返回对不上的场次。
+fn compare(eng: &Engine, fills: Vec<Fill>, start: i64, end: i64, now: i64) -> HashSet<String> {
     let mut guard = eng.recon.0.lock();
     let d = &mut *guard;
     if d.read_to == 0 || start > d.read_to {
@@ -288,24 +299,47 @@ async fn pass(eng: &Arc<Engine>) -> Result<(), String> {
     (d.at, d.error) = (now, String::new());
     let news: Vec<Mismatch> = d.found.iter().filter(|x| !d.told.contains_key(&x.key)).cloned().collect();
     if news.is_empty() {
-        return Ok(());
+        return HashSet::new();
     }
     let shown = news.iter().take(5).map(|x| format!("· {}", x.text)).collect::<Vec<_>>().join("\n");
     let more = if news.len() > 5 { format!("（共 {} 处，只列前 5 处）", news.len()) } else { String::new() };
     eng.notes.forget("preopen:reconcile");
-    eng.notes.tell("preopen:reconcile", format!("⚠️ 对账：Predict 上的成交和账本对不上{more}。只是提醒，账本和止损都没改：\n{shown}"));
+    eng.notes.tell("preopen:reconcile", format!("⚠️ 对账：Predict 上的成交和账本对不上{more}。正在重新读取这几场的订单记录，真有漏记的会补上：\n{shown}"));
+    let windows: HashSet<String> = news.iter().map(|x| x.window.clone()).collect();
     d.told.extend(news.into_iter().map(|x| (x.key, now)));
     eng.store.set(TOLD, Some(&json!(d.told)));
-    Ok(())
+    windows
+}
+
+/// 对不上的场次：把每张单的记录重新读一遍。成交只增不减，读到漏掉的就按正常流程补记。返回补了几张。
+async fn reread(eng: &Arc<Engine>, windows: HashSet<String>) -> usize {
+    let legs: Vec<(u64, Side)> = {
+        let st = eng.lock();
+        let rows = windows.iter().flat_map(|w| st.book.window(w));
+        rows.flat_map(|(id, p)| p.legs().filter(|(_, l)| !l.state.never_placed()).map(move |(side, _)| (id, side)).collect::<Vec<_>>()).collect()
+    };
+    let mut more = 0;
+    for (id, side) in legs {
+        if eng.stopping() {
+            break;
+        }
+        match crate::cancel::read_leg(eng, id, side, Via::Bulk, Class::Low).await {
+            Ok(n) => more += usize::from(!n.more.is_zero()),
+            Err(e) if crate::account::hopeless(&e) => break,
+            Err(_) => {}
+        }
+    }
+    more
 }
 
 /// 逐场判断：开场半小时后、订单都有定论的（最多等 6 小时），且这一场的成交从头读全了。
 fn judge(eng: &Engine, d: &mut Inner, now: i64) {
+    let (lo, hi) = (now - WAIT_MS - HOUR_MS, now - SETTLE_MS);
+    let recent = eng.pick_filled(|_, _, p| (lo..=hi).contains(&p.start_ms).then(|| p.window.to_string()));
     let (windows, rows): (Vec<String>, HashMap<String, Vec<Arc<Pair>>>) = {
         let st = eng.lock();
-        let (lo, hi) = (now - WAIT_MS - HOUR_MS, now - SETTLE_MS);
         let mut names: HashSet<String> = d.pending.keys().cloned().collect();
-        names.extend(st.book.filled().filter(|(_, p)| (lo..=hi).contains(&p.start_ms)).map(|(_, p)| p.window.to_string()));
+        names.extend(recent);
         let mut names: Vec<String> = names.into_iter().filter(|w| !d.done.contains_key(w)).collect();
         names.sort();
         let rows = names.iter().map(|w| (w.clone(), st.book.window(w).map(|x| x.1.clone()).collect())).collect();

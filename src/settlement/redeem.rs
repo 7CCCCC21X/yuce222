@@ -40,6 +40,8 @@ const MIN_BNB: Usd = Usd(500_000_000_000_000);
 const WAIT: Duration = Duration::from_secs(120);
 
 pub const MARK: &str = "redeemed:";
+/// 领过、输掉的标记，持仓里不再列出之后还留这么久。
+const MARK_KEEP_MS: i64 = 30 * DAY_MS;
 pub const SENT: &str = "redeem_sent:";
 pub const GAS: &str = "redeem_gas";
 
@@ -229,12 +231,16 @@ pub async fn round(eng: &Arc<Engine>, manual: bool) -> Result<Summary, String> {
     let mut lines = vec![];
     let hanging = check_sent(eng, &mut lines).await;
     let rows = eng.api.positions().await.map_err(|e| format!("持仓没读到（{e}）"))?;
-    let known: Option<HashSet<String>> = (!live.config.redeem_all).then(|| {
-        let st = eng.lock();
-        st.book.filled().map(|(_, p)| p.market_id.to_string()).collect()
-    });
-    let mut list: Vec<Position> =
-        rows.iter().filter_map(Position::read).filter(|p| known.as_ref().is_none_or(|k| k.contains(&p.market_id))).collect();
+    let mut list: Vec<Position> = rows.iter().filter_map(Position::read).collect();
+    if !live.config.redeem_all {
+        // 只领本程序成交过的市场：内存里的，加上移进历史的
+        let mut known: HashSet<String> = eng.pick_filled(|_, _, p| Some(p.market_id.to_string())).into_iter().collect();
+        let others: Vec<String> = list.iter().map(|p| p.market_id.clone()).filter(|id| !known.contains(id)).collect();
+        if !others.is_empty() {
+            known.extend(eng.store.history_markets(others).await.map_err(|e| format!("历史记录没读出来（{e}）"))?);
+        }
+        list.retain(|p| known.contains(&p.market_id));
+    }
     let now = eng.now();
     let round = {
         let mut d = eng.redeem.inner.lock();
@@ -392,6 +398,17 @@ pub async fn round(eng: &Arc<Engine>, manual: bool) -> Result<Summary, String> {
     d.small.retain(|k, _| listed.contains(k));
     let ids: HashSet<&str> = list.iter().map(|p| p.market_id.as_str()).collect();
     d.read.retain(|k, _| ids.contains(k.as_str()));
+    // 持仓里早就不列了的，标记也不用再留
+    let old: Vec<String> = d
+        .marks
+        .iter()
+        .filter(|(k, v)| !listed.contains(*k) && i64_of(v, "at").unwrap_or(0) < now - MARK_KEEP_MS)
+        .map(|x| x.0.clone())
+        .collect();
+    for k in old {
+        d.marks.remove(&k);
+        eng.store.set(&format!("{MARK}{k}"), None);
+    }
     d.last = sum.clone();
     Ok(sum)
 }

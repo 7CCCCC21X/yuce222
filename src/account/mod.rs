@@ -131,7 +131,7 @@ async fn snapshot(eng: &Arc<Engine>) -> Result<(), String> {
     let started = eng.now();
     let began = Instant::now();
     eng.lock().gate.snap.started = started;
-    let result = async {
+    let orders = async {
         let v2 = live.config.preopen.predict_protocol || !eng.pick_working(|_, _, p| p.v2.then_some(())).is_empty();
         let (mut rows, mut pages) = eng.api.open_orders(false).await.map_err(|e| e.to_string())?;
         if v2 {
@@ -142,30 +142,33 @@ async fn snapshot(eng: &Arc<Engine>) -> Result<(), String> {
         if let Some(bad) = rows.iter().find(|r| r.bid && (r.amount == 0 || r.filled > r.amount)) {
             return Err(format!("账户订单 #{} 缺少有效数量", bad.id));
         }
-        let balance_at = eng.now();
-        let balance = balance(eng).await?;
-        Ok((rows, pages, balance, balance_at))
+        Ok((rows, pages))
     }
     .await;
-    let (rows, pages, balance, balance_at) = match result {
-        Ok(x) => x,
-        Err(e) => {
-            let mut st = eng.lock();
-            st.gate.snap.at = 0;
-            st.gate.snap.failed = e.clone();
-            return Err(e);
-        }
+    let failed = |e: String| {
+        let mut st = eng.lock();
+        st.gate.snap.at = 0;
+        st.gate.snap.failed = e.clone();
+        e
     };
+    let (rows, pages) = orders.map_err(failed)?;
+    // 挂单名单读到了就先用上：余额读不到只是不能挂新的，成交和作废照样要管
+    apply(eng, &rows, started).await;
+    let _old = {
+        let listed: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let mut st = eng.lock();
+        st.gate.listed_at = started;
+        std::mem::replace(&mut st.gate.listed, listed)
+    };
+    let balance_at = eng.now();
+    let balance = balance(eng).await.map_err(failed)?;
     let read_ms = eng.now() - started;
     eng.metrics.record(Stage::Snapshot, began.elapsed());
-    apply(eng, &rows).await;
     let strangers = strangers(eng, &rows);
-    let listed: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
     let reserved: Usd = rows.iter().filter(|r| r.bid).map(|r| Usd((r.stake as i128) - portion(r.stake, r.filled, r.amount))).sum();
     let pace = eng.api.main().budget.orders_pace();
     let page_ms = if pace > 220.0 { (PAGE_MS * 220.0 / pace).max(PAGE_MIN_MS) } else { PAGE_MS };
-    // 换下来的旧名单等放开锁再释放
-    let _old = {
+    let first = {
         let mut st = eng.lock();
         let done = st.gate.snap.done + 1;
         let snap = Snap {
@@ -182,15 +185,15 @@ async fn snapshot(eng: &Arc<Engine>) -> Result<(), String> {
             orders: rows.len(),
             strangers,
         };
-        let old = (std::mem::replace(&mut st.gate.snap, snap), std::mem::replace(&mut st.gate.listed, listed));
+        st.gate.snap = snap;
         while st.gate.spent.front().is_some_and(|(at, _)| *at <= balance_at) {
             st.gate.spent.pop_front();
         }
-        if done == 1 {
-            tracing::info!("第一次账户快照：挂单 {} 张（{pages} 页，{:.1} 秒），余额 {balance}", rows.len(), read_ms as f64 / 1000.0);
-        }
-        old
+        done == 1
     };
+    if first {
+        tracing::info!("第一次账户快照：挂单 {} 张（{pages} 页，{:.1} 秒），余额 {balance}", rows.len(), read_ms as f64 / 1000.0);
+    }
     eng.pulse.snapshot.store(eng.now(), std::sync::atomic::Ordering::Relaxed);
     eng.bells.place.notify_one();
     sweep_orphans(eng).await;
@@ -213,19 +216,24 @@ async fn balance(eng: &Engine) -> Result<Usd, String> {
     eng.chain.usdt_balance().await.map(|b| Usd(b.min(i128::MAX as u128) as i128)).map_err(|e| format!("USDT 余额：{e}"))
 }
 
-/// 快照里的成交和订单号写进账本；分小段加锁，不挡撤单。
-async fn apply(eng: &Arc<Engine>, rows: &[OrderRow]) {
+/// 快照里的成交和订单号写进账本；分小段加锁，不挡撤单。`started`：这份名单从什么时候开始读的。
+async fn apply(eng: &Arc<Engine>, rows: &[OrderRow], started: i64) {
     let mut learned: Vec<(u64, FillNews)> = vec![];
+    let mut back = vec![];
     for part in rows.chunks(200) {
-        apply_part(eng, part, &mut learned);
+        apply_part(eng, part, started, &mut learned, &mut back);
         tokio::task::yield_now().await;
+    }
+    if !back.is_empty() {
+        eng.notes.tell("db:back", format!("⚠️ {} 张单账本里以为已经了结，账户上却还挂着：马上重新撤。比如 {}", back.len(), back[0]));
+        eng.bells.cancel.notify_one();
     }
     for (id, n) in learned {
         eng.learned(id, n);
     }
 }
 
-fn apply_part(eng: &Engine, part: &[OrderRow], learned: &mut Vec<(u64, FillNews)>) {
+fn apply_part(eng: &Engine, part: &[OrderRow], started: i64, learned: &mut Vec<(u64, FillNews)>, back: &mut Vec<String>) {
     let now = eng.now();
     let today = beijing_day(now);
     let mut st = eng.lock();
@@ -236,6 +244,12 @@ fn apply_part(eng: &Engine, part: &[OrderRow], learned: &mut Vec<(u64, FillNews)
             .get(id)
             .and_then(|p| p.legs().find(|(_, l)| *l.hash == *r.hash || *l.api_hash == *r.hash).map(|(s, l)| (s, l.id == r.id)));
         let Some((side, known)) = found else { continue };
+        if st.book.get(id).is_some_and(|p| p.wrongly_done(side, started)) {
+            back.push(st.book.edit(id, |p| {
+                p.bring_back(side);
+                p.to_string()
+            }).unwrap_or_default());
+        }
         if known && r.filled == 0 {
             continue; // 绝大多数：挂着、没成交
         }
@@ -432,18 +446,20 @@ async fn ready(eng: &Arc<Engine>, checked: &mut bool) -> Option<String> {
 pub const LOOK_MS: i64 = 5_000;
 const LOOK_FIRST_MS: i64 = 10_000;
 
-/// 该单独读记录的挂单。
+/// 该单独读记录的挂单，开场近的在前。
 pub fn uncovered(eng: &Engine) -> Vec<u64> {
+    /// 名单一直读不到时，一轮最多逐张读这么多条：先顾快开场的，额度留给撤单。
+    const MOST: usize = 60;
     let now = eng.now();
     let (at, stale) = {
         let st = eng.lock();
-        (st.gate.snap.at, st.gate.snap.stale_ms())
+        (st.gate.listed_at, st.gate.snap.stale_ms())
     };
-    if at == 0 {
-        return vec![]; // 第一份快照会一次覆盖全部
+    if at == 0 && now - eng.started_ms < 60_000 {
+        return vec![]; // 刚启动：第一份名单马上会一次覆盖全部
     }
-    let covered = now - at <= stale;
-    let read = eng.pick_working(|st, id, p| {
+    let covered = at > 0 && now - at <= stale;
+    let mut read = eng.pick_working(|st, id, p| {
         if p.phase != Phase::Active || now - p.checked_ms < LOOK_MS || now - p.created_ms < LOOK_FIRST_MS || st.placing.contains(&id) {
             return None;
         }
@@ -452,15 +468,17 @@ pub fn uncovered(eng: &Engine) -> Vec<u64> {
             LegState::Removed => now >= p.final_read_ms(l, now),
             _ => false,
         });
-        needs.then_some(id)
+        needs.then_some((p.start_ms, id))
     });
+    read.sort_unstable();
+    read.truncate(MOST);
     if !read.is_empty() {
         let mut st = eng.lock();
-        for id in &read {
+        for (_, id) in &read {
             st.book.touch(*id, |p| p.checked_ms = now);
         }
     }
-    read
+    read.into_iter().map(|x| x.1).collect()
 }
 
 /// 限流或登录问题引起的失败，不必每张单都再试。

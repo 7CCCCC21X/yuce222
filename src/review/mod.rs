@@ -5,7 +5,7 @@
 
 pub mod queue;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use rusqlite::Connection;
@@ -13,12 +13,15 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::config::CardSet;
+use crate::engine::Engine;
 use crate::market::cards::CardId;
 use crate::market::rules::on_weekend;
 use crate::order::pair::{LegState, Outcome, Pair, Phase, Side};
+use crate::settlement::HISTORY_AFTER_MS;
+use crate::storage::Store;
 use crate::util::jsonx::scalar;
 use crate::util::num::{Cents, Usd};
-use crate::util::time::{beijing, beijing_day, MINUTE_MS};
+use crate::util::time::{beijing, beijing_day, day_end_ms, day_start_ms, MINUTE_MS};
 
 /// 挂单方返佣：吃单方手续费的四分之一。
 const REBATE_SHARE: f64 = 0.25;
@@ -53,6 +56,20 @@ impl Filter {
                 Week::Weekday => !on_weekend(p.start_ms),
             }
     }
+}
+
+/// 开场日期在 [first, last]（北京日期，空 = 不限）里的全部记录：内存里的，加上移进历史的。
+pub async fn rows_between(eng: &Engine, first: &str, last: &str) -> Result<Vec<Arc<Pair>>, String> {
+    let from = if first.is_empty() { 0 } else { day_start_ms(first) };
+    let to = if last.is_empty() { i64::MAX } else { day_end_ms(last) };
+    // 先取内存再读历史：中途正好被移走的两边都有，按键去重，不会漏
+    let mut rows = eng.pick_all(|_, _, p| (from..to).contains(&p.start_ms).then(|| p.clone()));
+    if from < eng.now() - HISTORY_AFTER_MS {
+        let old = eng.store.history(from, to).await?;
+        let seen: HashSet<Arc<str>> = rows.iter().map(|p| p.slug.clone()).collect();
+        rows.extend(old.into_iter().filter(|p| !seen.contains(&p.slug)));
+    }
+    Ok(rows)
 }
 
 /// 这张单签的吃单费率；没写的按 2% 估。
@@ -467,31 +484,68 @@ fn kept_counts(c: &Connection) -> rusqlite::Result<Archived> {
     Ok(out)
 }
 
-/// 删掉开场早于 `before` 的归档明细，条数并进累计。一次最多两万条。
+/// 归档的条数：整张表只数一次，之后归档几条加几条。清理明细不改变条数。
+#[derive(Default)]
+pub struct ArchivedCount(parking_lot::Mutex<Option<Archived>>);
+
+impl ArchivedCount {
+    pub fn moved(&self, rows: &[Arc<Pair>]) {
+        if let Some(all) = self.0.lock().as_mut() {
+            for p in rows {
+                *all.entry((p.day.clone(), p.key.clone())).or_default() += 1;
+            }
+        }
+    }
+    pub async fn get(&self, store: &Store) -> Archived {
+        if let Some(all) = self.0.lock().clone() {
+            return all;
+        }
+        let Ok(Ok(all)) = store.read(archived_counts).await else { return Archived::new() };
+        self.0.lock().get_or_insert(all).clone()
+    }
+}
+
+/// 一次加写锁最多删这么多条：下单前的那次提交不能等它。
+const PURGE_STEP: usize = 500;
+
+/// 删掉开场早于 `before` 的归档明细，条数并进累计。归档是按时间先后放进去的，从最早的看起，看到不用删的就停。
 pub fn purge_archive(c: &mut Connection, before: i64) -> Result<usize, String> {
     let day = beijing_day(before);
-    let run = |c: &mut Connection| -> rusqlite::Result<usize> {
-        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut counts = kept_counts(&tx)?;
-        let rows: Vec<(i64, Option<String>, Option<String>)> = {
-            let mut q = tx.prepare(
-                "SELECT rowid, json_extract(body,'$.day'), json_extract(body,'$.key') FROM archive WHERE json_extract(body,'$.day') < ?1 ORDER BY rowid LIMIT 20000",
+    let mut step = |after: i64| -> rusqlite::Result<(i64, usize)> {
+        // 先不加锁地找，找到了再开写事务删
+        let rows: Vec<(i64, String, String)> = {
+            let mut q = c.prepare_cached(
+                "SELECT rowid, json_extract(body,'$.day'), json_extract(body,'$.key') FROM archive WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
             )?;
-            let got = q.query_map([&day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            let read = |r: &rusqlite::Row| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, Option<String>>(2)?.unwrap_or_default()));
+            let got = q.query_map((after, PURGE_STEP as i64), read)?.collect::<rusqlite::Result<_>>()?;
             got
         };
-        for (id, day, key) in &rows {
-            tx.execute("DELETE FROM archive WHERE rowid=?1", [id])?;
-            *counts.entry((day.clone().unwrap_or_default(), key.clone().unwrap_or_default())).or_default() += 1;
+        let last = rows.last().map_or(after, |r| r.0);
+        let old: Vec<_> = rows.into_iter().filter(|r| r.1 < day).collect();
+        if old.is_empty() {
+            return Ok((last, 0));
         }
-        if !rows.is_empty() {
-            let v: Value = counts.iter().map(|((d, k), n)| (format!("{d}|{k}"), json!(n))).collect::<serde_json::Map<_, _>>().into();
-            tx.execute("INSERT INTO settings VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET body=excluded.body", (COUNTS, v.to_string()))?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut counts = kept_counts(&tx)?;
+        for (id, day, key) in &old {
+            tx.prepare_cached("DELETE FROM archive WHERE rowid=?1")?.execute([id])?;
+            *counts.entry((day.clone(), key.clone())).or_default() += 1;
         }
+        let v: Value = counts.iter().map(|((d, k), n)| (format!("{d}|{k}"), json!(n))).collect::<serde_json::Map<_, _>>().into();
+        tx.execute("INSERT INTO settings VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET body=excluded.body", (COUNTS, v.to_string()))?;
         tx.commit()?;
-        Ok(rows.len())
+        Ok((last, old.len()))
     };
-    run(c).map_err(|e| e.to_string())
+    let (mut after, mut total) = (0, 0);
+    loop {
+        let (last, n) = step(after).map_err(|e| e.to_string())?;
+        (after, total) = (last, total + n);
+        if n == 0 {
+            return Ok(total);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5)); // 让写入线程先走
+    }
 }
 
 /// 今天的汇总，首页用。

@@ -32,6 +32,15 @@ const LATE_MS: i64 = 120_000;
 const LEAD_MS: i64 = 15_000;
 /// 记住最近多少次发布延迟；至少这么多次才用。
 const LAGS: usize = 40;
+/// 晚得比这还多的不拿来学：不是正常的发布节奏。
+const LEARN_MAX_MS: i64 = 600_000;
+/// 比学到的最长延迟还晚这么多，当作这一场不发了，改成慢慢问。
+const GIVE_UP_MS: i64 = 900_000;
+const PROBE_LATE_MS: i64 = 30_000;
+/// 这么久等不到下一场，就往后多看几十场：可能只是中间缺了一段。每次隔这么久。
+const GAP_MS: i64 = 300_000;
+/// 往后多看时，连续这么多场没有才停。
+const GAP_LOOK: usize = 40;
 const MIN_LAGS: usize = 5;
 const SPRINT_MS: i64 = 500;
 const PROBE_MS: i64 = 2_000;
@@ -52,6 +61,8 @@ const REFRESH_MS: i64 = 30_000;
 const REFRESH_FAR_MS: i64 = 900_000;
 /// 一张卡两次整页读之间至少隔这么久。
 const ROUNDS_GAP_MS: i64 = 15_000;
+/// 公开这么久还没被探测那一路接走的，系列接口读到时直接接。
+const MISSED_MS: i64 = 30_000;
 
 #[derive(Default)]
 struct Probe {
@@ -69,8 +80,10 @@ struct Inner {
     listed: HashMap<CardId, i64>,
     /// 各卡最近一次查到新发布的时刻。
     listed_at: HashMap<CardId, i64>,
-    /// 进入范围到发布的间隔。
-    lags: VecDeque<i64>,
+    /// 每种周期：进入范围到发布的间隔。不同周期的发布延迟不一样，分开学。
+    lags: BTreeMap<i64, Lags>,
+    /// 迟迟等不到下一场的卡，最近一次往后多看是什么时候。
+    gap_at: HashMap<CardId, i64>,
     /// 实际发布时刻和按周期预计的差。
     deltas: VecDeque<i64>,
     probes: HashMap<(i64, i64), Probe>,
@@ -87,6 +100,14 @@ struct Inner {
     scanned_at: i64,
     note: String,
     probed: u64,
+}
+
+/// 一种周期学到的发布延迟。
+#[derive(Default)]
+struct Lags {
+    seen: VecDeque<i64>,
+    /// 学到哪一场了：同一场只学一次。
+    upto: i64,
 }
 
 type Reading = Arc<OnceCell<Result<Arc<Listing>, ApiError>>>;
@@ -127,18 +148,25 @@ pub struct ScanStatus {
 }
 
 impl Inner {
-    /// 学到的发布延迟：（最短, 中位, 最长）。
-    fn lag(&self) -> Option<(i64, i64, i64)> {
-        if self.lags.is_empty() {
-            return None;
-        }
-        let mut v: Vec<i64> = self.lags.iter().copied().collect();
+    /// 学到的发布延迟：（最短, 中位, 最长）。`cycle` 为 None = 全部周期合在一起看。
+    fn lag(&self, cycle: Option<i64>) -> Option<(i64, i64, i64)> {
+        let mut v: Vec<i64> = self.lags.iter().filter(|(k, _)| cycle.is_none_or(|c| **k == c)).flat_map(|(_, l)| l.seen.iter().copied()).collect();
         v.sort_unstable();
-        Some((v[0], v[v.len() / 2], v[v.len() - 1]))
+        Some((*v.first()?, v[v.len() / 2], *v.last()?))
+    }
+
+    /// 记下一场进入范围后多久才发布。`entered`：进入提前范围的时刻；`at`：发布的时刻。
+    fn learn(&mut self, cycle: i64, start: i64, entered: i64, at: i64) {
+        let l = self.lags.entry(cycle).or_default();
+        if start > l.upto && (0..=LEARN_MAX_MS).contains(&(at - entered)) {
+            l.upto = start;
+            push(&mut l.seen, at - entered);
+        }
     }
 
     /// 这一组下一次探测隔多久、用什么优先级。
     fn pace(&self, now: i64, cards: &[CardId], entered: i64, poll_ms: i64, left: Option<i64>) -> (i64, Class) {
+        let cycle = cards.first().map_or(0, |c| c.get().cycle_ms());
         let due = cards.iter().any(|c| {
             self.listed_at.get(c).is_some_and(|at| {
                 let next = at + c.get().cycle_ms();
@@ -146,11 +174,14 @@ impl Inner {
             })
         });
         let since = now - entered;
-        let learned = (self.lags.len() >= MIN_LAGS).then(|| self.lag()).flatten();
+        let enough = self.lags.get(&cycle).is_some_and(|l| l.seen.len() >= MIN_LAGS);
+        let learned = enough.then(|| self.lag(Some(cycle))).flatten();
         let lead = learned.map_or(0, |(min, ..)| (min - LEAD_MS).max(0));
         let sprint = due || (lead..=lead + LATE_MS).contains(&since);
         if !sprint {
-            return (PROBE_MS.min(poll_ms), Class::Normal);
+            // 早该发布了还没有，多半是这一场不发：慢慢问，省下的额度留给别的
+            let overdue = since > learned.map_or(0, |(.., max)| max) + GIVE_UP_MS;
+            return if overdue { (PROBE_LATE_MS, Class::Low) } else { (PROBE_MS.min(poll_ms), Class::Normal) };
         }
         if let Some((min, _, max)) = learned {
             let (from, to) = (min - 1_500, (max + 1_500).min(min + FOCUS_SPAN_MS));
@@ -271,7 +302,7 @@ impl Discovery {
 
     pub fn status(&self, now: i64) -> ScanStatus {
         let d = self.inner.lock();
-        let lag = d.lag();
+        let lag = d.lag(None);
         let s = |v: i64| v as f64 / 1000.0;
         let mut deltas: Vec<i64> = d.deltas.iter().copied().collect();
         deltas.sort_unstable();
@@ -284,7 +315,7 @@ impl Discovery {
             lag_min_s: lag.map(|l| s(l.0)),
             lag_mid_s: lag.map(|l| s(l.1)),
             lag_max_s: lag.map(|l| s(l.2)),
-            lags: d.lags.len(),
+            lags: d.lags.values().map(|l| l.seen.len()).sum(),
             delta_mid_s: deltas.get(deltas.len() / 2).map(|v| s(*v)),
             protocol_skips: d.protocol.iter().map(|(k, v)| (k.clone(), *v)).collect(),
             listed_until: d.listed.iter().map(|(c, t)| (c.get().key.to_string(), *t)).collect(),
@@ -384,7 +415,7 @@ fn pass(eng: &Arc<Engine>) -> i64 {
         let me = eng.clone();
         eng.spawn(&eng.core, "探测新场次", async move { probe(&me, job).await });
     }
-    let backlog = eng.queue.len() > QUEUE_MAX;
+    let backlog = eng.queue.backlog() > QUEUE_MAX;
     if full {
         once(eng, "全扫", |e| &e.disc.scanning, full_scan);
     }
@@ -444,6 +475,7 @@ async fn probe(eng: &Arc<Engine>, job: Job) {
     let result = ask(eng, card, start, job.class).await;
     let now = eng.now();
     let mut found = None;
+    let mut delay_us = 0;
     {
         let mut d = eng.disc.inner.lock();
         let mut missed_us = 0;
@@ -470,10 +502,10 @@ async fn probe(eng: &Arc<Engine>, job: Job) {
                     return;
                 }
                 if missed_us > 0 {
-                    eng.metrics.record_us(Stage::Publish, eng.clock.now_us() - missed_us);
-                    if (0..=600_000).contains(&(now - job.entered)) {
-                        push(&mut d.lags, now - job.entered);
-                    }
+                    delay_us = since_publish(eng, l.published_ms, missed_us);
+                    eng.metrics.record_us(Stage::Publish, delay_us);
+                    let at = if l.published_ms > 0 { l.published_ms.min(now) } else { now };
+                    d.learn(card.get().cycle_ms(), start, job.entered, at);
                 }
                 found = Some((l, read_ms, read_at, missed_us));
             }
@@ -482,15 +514,26 @@ async fn probe(eng: &Arc<Engine>, job: Job) {
     let Some((l, read_ms, read_at, missed_us)) = found else { return };
     take(eng, card, start, l.clone(), read_ms, read_at, missed_us / 1000);
     if missed_us > 0 {
-        let ms = (read_ms - missed_us / 1000) as f64;
-        eng.latest.lock().found =
-            Some(Seen { at: now, name: card.get().window_name(start), ms, note: "上次查还没有到查到".into() });
+        let note = if l.published_ms > 0 { "公开到查到" } else { "上次查还没有到查到" };
+        eng.latest.lock().found = Some(Seen { at: now, name: card.get().window_name(start), ms: delay_us as f64 / 1000.0, note: note.into() });
     }
     tracing::info!("新场次发布：{}", card.get().window_name(start));
     // 同组其余的卡、这张卡再往后的场次：马上并发去读
     let mut all = vec![chase(eng.clone(), card, missed_us / 1000, 1)];
     all.extend(job.followers.into_iter().map(|c| chase(eng.clone(), c, missed_us / 1000, 1)));
     futures_util::future::join_all(all).await;
+}
+
+/// 从公开到现在过了多久（微秒），取上限：交易所写了公开时刻的，按两边时钟可能差的最大值算；
+/// 没写的，用最近一次查还没有的时刻。
+fn since_publish(eng: &Engine, published_ms: i64, missed_us: i64) -> i64 {
+    let now = eng.clock.now_us();
+    let since_miss = now - missed_us;
+    if published_ms <= 0 {
+        return since_miss;
+    }
+    let ahead = eng.clock.server_offset_ms().map_or(0, |(_, high)| high.clamp(0, 1_000));
+    (now - published_ms * 1000 + ahead * 1000).clamp(0, since_miss.max(0))
 }
 
 /// 沿着一张卡往后读，直到连续 `stop` 场没发布。
@@ -569,11 +612,35 @@ fn wanted(eng: &Engine, live: &Live, card: CardId, slug: &str, start: i64) -> Ve
 async fn full_scan(eng: Arc<Engine>) {
     let live = eng.live();
     let cards: Vec<CardId> = live.config.preopen.markets.iter().collect();
+    let gaps = gaps(&eng, &live);
     use futures_util::StreamExt;
-    futures_util::stream::iter(cards.into_iter().map(|c| chase(eng.clone(), c, 0, MISS_STOP)))
+    futures_util::stream::iter(cards.into_iter().map(|c| chase(eng.clone(), c, 0, if gaps.contains(&c) { GAP_LOOK } else { MISS_STOP })))
         .buffer_unordered(4)
         .collect::<Vec<_>>()
         .await;
+}
+
+/// 等下一场等了太久的卡：往后多看一段。每张卡隔几分钟才算一次。
+fn gaps(eng: &Engine, live: &Live) -> Vec<CardId> {
+    let now = eng.now();
+    let windows = eng.disc.windows(eng, live);
+    let mut d = eng.disc.inner.lock();
+    let mut firsts: BTreeMap<CardId, i64> = BTreeMap::new();
+    for (card, start) in windows {
+        if start > d.listed.get(&card).copied().unwrap_or(0) {
+            firsts.entry(card).or_insert(start);
+        }
+    }
+    let ahead = |c: CardId| live.config.preopen.timing(c, None).ahead_min * 60_000;
+    let mut out = vec![];
+    for (card, start) in firsts {
+        let late = now - (start - ahead(card)) > GAP_MS + d.lag(Some(card.get().cycle_ms())).map_or(0, |l| l.2);
+        if late && now - d.gap_at.get(&card).copied().unwrap_or(0) >= GAP_MS {
+            d.gap_at.insert(card, now);
+            out.push(card);
+        }
+    }
+    out
 }
 
 // --- 已发布的场次 -----------------------------------------------------------------------------------------------------------
@@ -698,13 +765,22 @@ async fn rounds(eng: &Arc<Engine>, card: CardId, whole: bool) -> Result<bool, Ap
             d.scanned_at = read_ms;
             for l in &list {
                 d.keep(l, read_ms);
+                // 早就发布了的也能学到发布延迟：刚启动就能对准下一次
+                if l.published_ms > 0 {
+                    let entered = l.start - live.config.preopen.timing(card, None).ahead_min * 60_000;
+                    d.learn(card.get().cycle_ms(), l.start, entered, l.published_ms);
+                }
             }
         }
         check_states(eng, &list).await;
         let last = list.last().map_or(0, |l| l.start);
         for l in list {
             if l.start > eng.disc.listed(card) {
-                continue; // 新发布的由探测那一路接，免得两边抢
+                // 新发布的由探测那一路接，免得两边抢；公开了好一会儿还没人接，说明中间缺了一段、探测卡在缺的那场
+                if l.published_ms > 0 && read_ms - l.published_ms >= MISSED_MS {
+                    take(eng, card, l.start, l, read_ms, read_at, 0);
+                }
+                continue;
             }
             offer(eng, card, l, read_ms, read_at, false, 0);
         }
@@ -731,6 +807,9 @@ async fn check_states(eng: &Arc<Engine>, list: &[Arc<Listing>]) {
                 st.book.window(&l.slug).filter(|(id, p)| p.phase == Phase::Active && !st.placing.contains(id)).map(|x| x.0).collect();
             if rows.is_empty() {
                 continue;
+            }
+            if l.status.is_empty() || l.trading.is_empty() {
+                continue; // 没写状态 = 不知道，不能当成出了问题去撤单
             }
             let open = l.trading.eq_ignore_ascii_case("OPEN");
             for id in &rows {
@@ -778,8 +857,8 @@ mod tests {
         assert_eq!(d.pace(T, &cards, T, 5_000, Some(200)).0, SPRINT_MS);
         assert_eq!(d.pace(T + LATE_MS + 1, &cards, T, 5_000, Some(200)).0, PROBE_MS);
         // 学到 85 秒左右发布之后：先慢查，快到时加密，最可能的几秒最密
-        for lag in [84_000, 85_000, 85_200, 86_000, 85_500] {
-            push(&mut d.lags, lag);
+        for (i, lag) in [84_000, 85_000, 85_200, 86_000, 85_500].into_iter().enumerate() {
+            d.learn(300_000, 1 + i as i64, 0, lag);
         }
         assert_eq!(d.pace(T + 10_000, &cards, T, 5_000, Some(200)).0, PROBE_MS);
         assert_eq!(d.pace(T + 70_000, &cards, T, 5_000, Some(200)).0, SPRINT_MS);
@@ -791,6 +870,26 @@ mod tests {
         // 上次发布一个周期后也算快到了
         d.listed_at.insert(btc(), T);
         assert_eq!(d.pace(T + 300_000 - EARLY_MS, &cards, T - 900_000, 5_000, None).0, SPRINT_MS);
+    }
+
+    #[test]
+    fn each_cycle_learns_its_own_delay() {
+        let mut d = Inner::default();
+        let hour = CardId::of_key("BTC-1H").unwrap();
+        for i in 0..6i64 {
+            d.learn(300_000, 1 + i, 0, 54_000 + i * 100);
+            d.learn(3_600_000, 1 + i, 0, 264_000 + i * 100);
+            d.learn(300_000, 1 + i, 0, 1); // 同一场只学一次
+        }
+        d.learn(300_000, 99, 0, 3_600_000); // 晚得离谱的不学
+        assert_eq!(d.lag(Some(300_000)), Some((54_000, 54_300, 54_500)));
+        assert_eq!(d.lag(Some(3_600_000)), Some((264_000, 264_300, 264_500)));
+        // 五分钟卡在 54 秒附近最密，小时卡这时还不急
+        assert_eq!(d.pace(T + 54_200, &[btc()], T, 5_000, Some(4_000)).0, FOCUS_MS);
+        assert_eq!(d.pace(T + 54_200, &[hour], T, 5_000, Some(4_000)).0, PROBE_MS);
+        assert_eq!(d.pace(T + 264_200, &[hour], T, 5_000, Some(4_000)).0, FOCUS_MS);
+        // 早该发布了还没有：放慢，省下额度
+        assert_eq!(d.pace(T + 54_500 + GIVE_UP_MS + 1, &[btc()], T, 5_000, Some(4_000)), (PROBE_LATE_MS, Class::Low));
     }
 
     #[test]

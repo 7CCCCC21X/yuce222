@@ -17,7 +17,7 @@ use crate::market::listing::{resolution, settled};
 use crate::network::api::{ApiError, Via};
 use crate::network::pacer::{Class, Group};
 use crate::order::book::Rid;
-use crate::order::pair::{FillNews, LegState, Outcome, SettleWait, Side};
+use crate::order::pair::{FillNews, LegState, Outcome, Pair, SettleWait, Side};
 use crate::util::jsonx::str_of;
 use crate::util::num::Usd;
 use crate::util::text::brief;
@@ -26,6 +26,8 @@ use crate::util::time::DAY_MS;
 /// 每个市场多久看一次结算没有。
 const SETTLE_LOOK_MS: i64 = 60_000;
 const ARCHIVE_AFTER_MS: i64 = 2 * DAY_MS;
+/// 有成交的记录在内存里留这么久，之后移进历史表，复盘时再读。
+pub const HISTORY_AFTER_MS: i64 = 7 * DAY_MS;
 const ARCHIVE_EVERY_MS: i64 = 3_600_000;
 const ARCHIVE_BATCH: usize = 200;
 /// 归档明细保留多久。
@@ -233,10 +235,7 @@ pub async fn housekeeping(eng: Arc<Engine>) {
     let (mut archived, mut stuck, mut purged) = (0, 0, 0);
     while !eng.stopping() {
         let now = eng.now();
-        eng.clock.discipline().inspect(|us| {
-            eng.notes.tell("clock", format!("⚠️ 系统时间跳了 {:.1} 秒，已跟上。请检查服务器的校时服务", *us as f64 / 1e6));
-            eng.bells.cancel.notify_one();
-        });
+        mind_the_clock(&eng);
         eng.check_stops();
         if now - stuck >= 60_000 {
             stuck = now;
@@ -254,6 +253,27 @@ pub async fn housekeeping(eng: Arc<Engine>) {
     }
 }
 
+/// 跟随系统时间；本机比 Predict 慢时把时刻往前拨，撤单才不会晚。
+fn mind_the_clock(eng: &Engine) {
+    if let Some(us) = eng.clock.discipline() {
+        eng.notes.tell("clock", format!("⚠️ 系统时间跳了 {:.1} 秒，已跟上。请检查服务器的校时服务", us as f64 / 1e6));
+        eng.bells.cancel.notify_one();
+    }
+    if let Some(us) = eng.clock.follow_server() {
+        let text = if us > 0 {
+            format!("⚠️ 本机时间比 Predict 慢 {:.1} 秒，撤单等时刻已按 Predict 的时间提前。请检查服务器的校时服务", us as f64 / 1e6)
+        } else {
+            "✅ 本机时间又和 Predict 对上了".into()
+        };
+        eng.notes.tell("clock:server", text);
+        eng.bells.cancel.notify_one();
+    }
+    if let Some((low, high)) = eng.clock.server_offset_ms().filter(|(low, high)| *low > 60_000 || *high < -2_000) {
+        let how = if low > 0 { format!("慢了至少 {} 秒，差得太多，没有自动调整", low / 1000) } else { format!("快了至少 {} 秒，撤单会偏早", -high / 1000) };
+        eng.notes.tell_every("clock:far", 6 * 3_600_000, format!("⚠️ 本机时间比 Predict {how}。请马上检查服务器的校时服务"));
+    }
+}
+
 fn check_stuck(eng: &Engine, now: i64) {
     let stuck = eng.pick_working(|_, _, p| p.stuck(now).then(|| p.clone()));
     for p in stuck.iter().take(3) {
@@ -267,26 +287,35 @@ fn check_stuck(eng: &Engine, now: i64) {
     }
 }
 
-/// 两天前结清、没成交的记录移出工作表。
+/// 结清很久的记录移出内存和工作表：两天前没成交的进归档，七天前的（有成交、有备注的）进历史。
 pub async fn archive(eng: &Arc<Engine>, now: i64) {
-    let old = eng.pick_all(|_, id, p| p.archivable(now - ARCHIVE_AFTER_MS).then_some(id));
+    let plain = |p: &Pair| p.archivable(now - ARCHIVE_AFTER_MS);
+    let old = eng.pick_all(|_, id, p| (plain(p) || p.aged(now - HISTORY_AFTER_MS)).then_some(id));
+    let (mut plains, mut others) = (0, 0);
     for part in old.chunks(ARCHIVE_BATCH) {
-        let rows: Vec<_> = {
+        if eng.stopping() {
+            return;
+        }
+        let (archive, history): (Vec<_>, Vec<_>) = {
             let mut st = eng.lock();
-            part.iter()
+            let rows: Vec<Arc<Pair>> = part
+                .iter()
                 .filter_map(|id| {
-                    st.book.get(*id).filter(|p| p.archivable(now - ARCHIVE_AFTER_MS))?;
+                    st.book.get(*id).filter(|p| plain(p) || p.aged(now - HISTORY_AFTER_MS))?;
                     st.kept.remove(id);
                     st.asking.remove(id);
                     st.book.remove(*id, false)
                 })
-                .collect()
+                .collect();
+            rows.into_iter().partition(|p| plain(p))
         };
-        eng.store.archive(rows);
+        (plains, others) = (plains + archive.len(), others + history.len());
+        eng.archived.moved(&archive);
+        eng.store.retire(archive, history);
         let _ = eng.store.flush().await;
     }
-    if !old.is_empty() {
-        tracing::info!("归档 {} 条两天前结清、没有成交的记录", old.len());
+    if plains + others > 0 {
+        tracing::info!("移出内存：两天前没成交的 {plains} 条进归档，七天前的 {others} 条进历史");
     }
 }
 

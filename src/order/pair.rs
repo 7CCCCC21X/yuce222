@@ -657,6 +657,34 @@ impl Pair {
         Ok(news)
     }
 
+    /// 账本以为这张单已经了结，可一份从 `started` 起读的挂单名单里它还在：名单比“了结”晚得多才算数
+    /// （刚撤的单在名单里可能晚几秒才消失）。开了场的不管：签名早就到期了。
+    pub fn wrongly_done(&self, side: Side, started: i64) -> bool {
+        const LAG_MS: i64 = 15_000;
+        self.leg(side).is_some_and(|l| {
+            matches!(l.state, LegState::Final | LegState::Rejected | LegState::NotFound | LegState::NotSent)
+                && l.filled < self.shares
+                && started > l.gone_ms.max(self.created_ms) + LAG_MS
+                && started < self.rest_until()
+        })
+    }
+
+    /// 重新当成挂着的，交给撤单循环去撤：钱重新占上，盈亏等撤完再算。
+    pub fn bring_back(&mut self, side: Side) {
+        if let Some(l) = self.leg_mut(side) {
+            (l.state, l.gone_ms) = (LegState::Open, 0);
+        }
+        self.phase = Phase::Closing;
+        self.reason = "账本以为已经了结，账户上还挂着".into();
+        self.retry_ms = 0;
+        if self.accounted {
+            self.accounted = false;
+            self.accounted_day.clear();
+            (self.pnl, self.result) = (Usd::ZERO, None);
+            self.late.clear();
+        }
+    }
+
     /// 按结果算盈亏：Σ（赔付 − 价格）× 成交份数。
     pub fn pnl_at(&self, result: Outcome) -> Usd {
         self.legs()
@@ -716,6 +744,11 @@ impl Pair {
             && self.legs().all(|(_, l)| {
                 matches!(l.state, LegState::Final | LegState::NotSent | LegState::Rejected) && l.filled.is_zero() && l.note.is_empty()
             })
+    }
+
+    /// 早就了结、只有复盘和领取还用得着的：移出内存，放进历史。
+    pub fn aged(&self, before: i64) -> bool {
+        self.accounted && self.phase == Phase::Closed && self.start_ms > 0 && self.settle_from() < before && self.late.iter().all(|l| l.at < before)
     }
 
     /// 计入某个北京日的盈亏。

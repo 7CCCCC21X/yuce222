@@ -82,13 +82,18 @@ pub struct State {
 }
 
 impl State {
+    /// 同 [`State::frozen_window`]，只看不改。
+    pub fn frozen_now(&self, window: &str) -> bool {
+        self.frozen.get(window).is_some_and(|rows| rows.iter().any(|id| self.holds_ladder(*id)))
+    }
+    fn holds_ladder(&self, id: Rid) -> bool {
+        self.kept.get(&id) == Some(&Kept::Ladder) && self.book.get(id).is_some_and(|p| p.phase == crate::order::pair::Phase::Active || !p.accounted)
+    }
+
     /// 这一场还有按旧档位表留着的单。
     pub fn frozen_window(&mut self, window: &str) -> bool {
         let Some(rows) = self.frozen.get(window) else { return false };
-        let held = rows.iter().any(|id| {
-            self.kept.get(id) == Some(&Kept::Ladder)
-                && self.book.get(*id).is_some_and(|p| p.phase == crate::order::pair::Phase::Active || !p.accounted)
-        });
+        let held = rows.iter().any(|id| self.holds_ladder(*id));
         if !held {
             self.frozen.remove(window);
         }
@@ -198,6 +203,8 @@ pub struct Engine {
     pub sweeps: crate::cancel::Sweeps,
     pub redeem: crate::settlement::redeem::Redeem,
     pub recon: crate::reconcile::Reconcile,
+    /// 归档了多少条（按天、按卡）。
+    pub archived: crate::review::ArchivedCount,
     /// 停摆监视用：各环节最近一次成功的时刻。
     pub pulse: crate::recovery::watch::Pulse,
     pub started_ms: i64,
@@ -256,6 +263,7 @@ impl Engine {
             sweeps: Default::default(),
             redeem: Default::default(),
             recon: Default::default(),
+            archived: Default::default(),
             pulse: Default::default(),
             started_ms: now,
             closed: p.closed,

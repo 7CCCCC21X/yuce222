@@ -15,7 +15,6 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
@@ -26,7 +25,7 @@ use crate::config::{keys, WebAuth};
 use crate::control::{Changes, Control, Pick};
 use crate::engine::Engine;
 use crate::notify::LogRing;
-use crate::review::{self, Archived, Filter, Week};
+use crate::review::{self, Filter, Week};
 use crate::util::time::beijing;
 
 const COOKIE: &str = "preopen_sid";
@@ -45,8 +44,6 @@ pub struct Web {
     sessions: Sessions,
     pub probe: Probe,
     push: watch::Sender<Arc<str>>,
-    /// 归档计数：一小时更新一次。
-    archived: Mutex<Option<(i64, Arc<Archived>)>>,
 }
 
 type Shared = Arc<Web>;
@@ -63,7 +60,6 @@ impl Web {
             sessions: Sessions::default(),
             probe: Probe::default(),
             push: watch::Sender::new("{}".into()),
-            archived: Mutex::new(None),
             control,
             logs,
         };
@@ -89,17 +85,6 @@ impl Web {
         let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else { return false };
         let name = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.split(':').next().unwrap_or("") };
         matches!(name, "localhost" | "127.0.0.1" | "::1") || self.auth.hosts.iter().any(|h| h.eq_ignore_ascii_case(name) || h.eq_ignore_ascii_case(host))
-    }
-
-    async fn archived(&self) -> Arc<Archived> {
-        let now = self.eng().now();
-        if let Some((_, a)) = self.archived.lock().as_ref().filter(|x| now - x.0 < 3_600_000) {
-            return a.clone();
-        }
-        let got = self.eng().store.read(review::archived_counts).await;
-        let counts = Arc::new(got.ok().and_then(Result::ok).unwrap_or_default());
-        *self.archived.lock() = Some((now, counts.clone()));
-        counts
     }
 
     /// 后台：量系统状况、把最新状态推给打开着的页面。
@@ -288,7 +273,7 @@ async fn events(State(web): State<Shared>, Extension(s): Extension<Session>) -> 
 
 async fn review_page(State(web): State<Shared>, q: Params) -> Response {
     let eng = web.eng().clone();
-    let archived = web.archived().await;
+    let archived = eng.archived.get(&eng.store).await;
     let cards = param(&q, "cards");
     let f = Filter {
         first: param(&q, "from").into(),
@@ -300,7 +285,10 @@ async fn review_page(State(web): State<Shared>, q: Params) -> Response {
             _ => Week::All,
         },
     };
-    let rows: Vec<_> = eng.lock().book.iter().map(|x| x.1.clone()).collect();
+    let rows = match review::rows_between(&eng, &f.first, &f.last).await {
+        Ok(r) => r,
+        Err(e) => return say(StatusCode::INTERNAL_SERVER_ERROR, format!("历史记录没读出来：{e}")),
+    };
     // 几万条记录要算一会儿，不占服务线程
     match tokio::task::spawn_blocking(move || serde_json::to_value(review::build(&rows, &archived, &f))).await {
         Ok(Ok(v)) => Json(v).into_response(),

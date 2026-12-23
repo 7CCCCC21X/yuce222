@@ -326,14 +326,13 @@ impl Book {
                 return false;
             }
         }
+        let (mut gone, mut fresh) = (vec![], vec![]);
         for (id, _) in moves {
             let row = &self.rows[id];
             let (slug, key, m) = (row.p.slug.clone(), row.p.key.clone(), row.m.clone());
             self.unindex(*id, &slug, &key, &m);
             self.by_slug.remove(&slug);
-            if let Some(store) = &self.store {
-                store.remove(slug);
-            }
+            gone.push(slug);
         }
         for (id, to) in moves {
             let mut row = self.rows.remove(id).expect("刚查过");
@@ -342,8 +341,11 @@ impl Book {
             let (slug, key, m) = (row.p.slug.clone(), row.p.key.clone(), row.m.clone());
             self.index(*id, &slug, &key, &m);
             self.by_slug.insert(slug, *id);
+            fresh.push(row.p.clone());
             self.rows.insert(*id, row);
-            self.save(*id);
+        }
+        if let Some(store) = &self.store {
+            store.swap(gone, fresh);
         }
         true
     }
@@ -485,6 +487,15 @@ impl Book {
                     continue;
                 }
             }
+            // 这一档让位的旧记录（`键@次数`）：还没核对完的先等；已经成交过这个价格和份数的，那一份就是持仓，不再挂
+            let aside = || self.window(window).map(|(_, p)| p).filter(|p| p.record_key() == key && *p.slug != *key);
+            if aside().any(|p| !p.accounted) {
+                waiting += 1;
+                continue;
+            }
+            if aside().any(|p| p.filled_any() && p.price == level.price && p.shares == level.size()) {
+                continue;
+            }
             // 同一场里别的键上已经有这个价格和份数（改过档位表）：不能再挂一份
             let same: Vec<&Arc<Pair>> = self
                 .window(window)
@@ -588,6 +599,52 @@ mod tests {
         b.remove(a, false).unwrap();
         assert_eq!(b.day_pnl("2026-12-23"), Usd::ZERO);
         b.audit().unwrap();
+    }
+
+    #[test]
+    fn a_crash_while_editing_loses_no_record() {
+        let mut b = Book::default();
+        let a = b.insert(sample(W, T)).unwrap();
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            b.touch(a, |p| {
+                p.tries = 7;
+                panic!("测试");
+            })
+        }));
+        assert!(crash.is_err());
+        assert_eq!((b.next_cancel(), b.get(a).map(|p| p.record_key().to_string())), (Some(T - 20_000), Some(W.to_string())), "到点照样撤");
+    }
+
+    #[test]
+    fn a_level_put_back_waits_for_the_old_order() {
+        // 47¢×20 这一档删掉又加回来：让了位的旧单还没核对完、或者已经成交，都不能再挂一份
+        let s = quoted(&[("PREOPEN_PRICE_CENTS", "49"), ("PREOPEN_SHARES", "10"), ("PREOPEN_LEVELS", "47x20")]);
+        let card = CardId::of_key("BTC-5M").unwrap();
+        let now = T - 3_600_000;
+        let old = |f: &dyn Fn(&mut Pair)| {
+            let mut b = Book::default();
+            let mut p = sample(&format!("{W}#1@0"), T);
+            (p.level, p.price, p.shares, p.phase) = (1, Cents(47), Shares::whole(20), Phase::Closing);
+            f(&mut p);
+            b.insert(p).unwrap();
+            let (list, waiting) = b.wanted_levels(W, card, T, &s, now, |_| false);
+            (list.iter().any(|x| x.0 == format!("{W}#1")), waiting)
+        };
+        assert_eq!(old(&|_| {}), (false, 1), "还没核对完：先等");
+        let done = |p: &mut Pair| (p.phase, p.accounted) = (Phase::Closed, true);
+        assert_eq!(old(&done), (true, 0), "核对完、没成交：可以挂");
+        let filled = |p: &mut Pair| {
+            p.up.as_mut().unwrap().filled = Shares::whole(20);
+            done(p);
+        };
+        assert_eq!(old(&filled), (false, 0), "成交过的那一份就是持仓");
+        // 很久以前被拒的旧记录不拦着
+        let refused = |p: &mut Pair| {
+            done(p);
+            p.refused_ms = now - 60_000;
+            p.legs_mut().for_each(|(_, l)| l.state = LegState::Rejected);
+        };
+        assert_eq!(old(&refused), (true, 0));
     }
 
     #[test]
