@@ -1,0 +1,93 @@
+//! 账本备份：在线备份到单独的文件，只留最近几份；恢复前先检查备份是否完整。
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, OpenFlags};
+
+use crate::util::time::{beijing, stamp};
+
+const PREFIX: &str = "preopen-";
+
+/// 在线备份：分小批拷贝，不挡写入。先写临时文件，检查通过再改名。
+pub fn backup(from: &Connection, dir: &Path, now_ms: i64, tag: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("建不了备份目录 {}：{e}", dir.display()))?;
+    let day = beijing(now_ms).date;
+    let clock: String = stamp(now_ms, true).chars().skip(6).filter(|c| *c != ':').collect();
+    let name = format!("{PREFIX}{day}-{clock}{}{tag}.sqlite3", if tag.is_empty() { "" } else { "-" });
+    let (temp, path) = (dir.join(format!(".{name}.tmp")), dir.join(name));
+    let done = (|| {
+        let mut to = Connection::open(&temp)?;
+        Backup::new(from, &mut to)?.run_to_completion(256, Duration::from_millis(2), None)?;
+        to.pragma_update(None, "journal_mode", "DELETE")?;
+        check(&to)
+    })();
+    if let Err(e) = done {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("备份失败：{e}"));
+    }
+    std::fs::File::open(&temp).and_then(|f| f.sync_all()).map_err(|e| format!("备份落盘失败：{e}"))?;
+    std::fs::rename(&temp, &path).map_err(|e| format!("备份改名失败：{e}"))?;
+    Ok(path)
+}
+
+fn check(conn: &Connection) -> rusqlite::Result<()> {
+    let said: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if said != "ok" {
+        return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT), Some(said)));
+    }
+    conn.query_row("SELECT COUNT(*) FROM pairs", [], |_| Ok(()))
+}
+
+/// 一个账本文件是否完整可用；返回工作记录数。
+pub fn verify(path: &Path) -> Result<i64, String> {
+    let conn =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("{} 打不开：{e}", path.display()))?;
+    check(&conn).map_err(|e| format!("{} 不完整：{e}", path.display()))?;
+    conn.query_row("SELECT COUNT(*) FROM pairs", [], |r| r.get(0)).map_err(|e| e.to_string())
+}
+
+/// 全部备份，新的在前。
+pub fn list(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(".sqlite3")))
+        .collect();
+    out.sort();
+    out.reverse();
+    out
+}
+
+/// 只留最近 `keep` 份（带标记的手动备份不算在内、也不删）。
+pub fn prune(dir: &Path, keep: usize) -> usize {
+    let auto = |p: &PathBuf| p.file_stem().and_then(|n| n.to_str()).is_some_and(|n| n.len() == PREFIX.len() + 17);
+    let old: Vec<PathBuf> = list(dir).into_iter().filter(auto).skip(keep).collect();
+    old.iter().filter(|p| std::fs::remove_file(p).is_ok()).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backups_are_whole_and_rotate() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("a.sqlite3")).unwrap();
+        conn.execute_batch("CREATE TABLE pairs(slug TEXT, body TEXT); INSERT INTO pairs VALUES('a','{}');").unwrap();
+        let out = dir.path().join("backups");
+        for i in 0..5 {
+            let p = backup(&conn, &out, 1_798_048_800_000 + i * 1000, "").unwrap();
+            assert_eq!(verify(&p), Ok(1));
+        }
+        backup(&conn, &out, 1_798_048_900_000, "升级前").unwrap();
+        assert_eq!(list(&out).len(), 6);
+        assert_eq!(prune(&out, 2), 3);
+        assert_eq!(list(&out).len(), 3);
+        std::fs::write(out.join("preopen-坏.sqlite3"), "不是数据库").unwrap();
+        assert!(verify(&out.join("preopen-坏.sqlite3")).is_err());
+    }
+}
