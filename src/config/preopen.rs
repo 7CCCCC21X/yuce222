@@ -347,6 +347,42 @@ fn bad_ladder(rungs: &[(i64, i64)]) -> bool {
         || rungs.windows(2).any(|w| w[0].0 <= w[1].0)
 }
 
+/// 具体是哪一档不对，放在规则前面。
+fn ladder_fault(rungs: &[(i64, i64)]) -> String {
+    let mut out = vec![];
+    if rungs.len() > MAX_LEVELS {
+        out.push(format!("现在有 {} 档", rungs.len()));
+    }
+    for (i, (c, n)) in rungs.iter().enumerate() {
+        let at = i + 1;
+        if !(1..=50).contains(c) {
+            out.push(format!("第 {at} 档价格是 {c}¢"));
+        } else if !(1..=500).contains(n) {
+            out.push(format!("第 {at} 档份数是 {n}"));
+        } else if c * n < MIN_SIDE_CENTS {
+            out.push(format!("第 {at} 档 {c}¢ × {n} 份只有 ${:.2}", (c * n) as f64 / 100.0));
+        }
+        if i > 0 && rungs[i - 1].0 <= *c {
+            out.push(format!("第 {at} 档 {c}¢ 没有比上一档 {}¢ 低", rungs[i - 1].0));
+        }
+    }
+    fault(out)
+}
+
+/// 「现在的问题」放在前面，后面接完整规则。
+fn fault(list: Vec<String>) -> String {
+    if list.is_empty() {
+        String::new()
+    } else {
+        format!("{}。规则：", list.join("；"))
+    }
+}
+
+fn unknown(names: &[String]) -> Option<String> {
+    let odd: Vec<&str> = names.iter().filter(|w| CardId::of_name(w).is_none()).map(String::as_str).collect();
+    (!odd.is_empty()).then(|| format!("不认识的卡：{}", odd.join("、")))
+}
+
 fn rungs(list: &[(i64, i64)]) -> Vec<Level> {
     list.iter().map(|(c, s)| Level { price: Cents(*c as u8), shares: *s as u32 }).collect()
 }
@@ -378,7 +414,10 @@ pub fn own_pick(env: &Env) -> Result<CardSet, String> {
     if named.is_empty() {
         return Ok(OWN_DEFAULT.iter().filter_map(|k| CardId::of_key(k)).collect());
     }
-    cards_of(&named).ok_or_else(|| format!("PREOPEN_OWN_MARKETS（单独设置哪几张卡）只能是 {}（逗号分隔）、all 或 none", sorted_shorts()))
+    cards_of(&named).ok_or_else(|| {
+        let what = fault(unknown(&named).into_iter().collect());
+        format!("{what}PREOPEN_OWN_MARKETS（单独设置哪几张卡）只能是 {}（逗号分隔）、all 或 none", sorted_shorts())
+    })
 }
 
 /// 单独设置表的顺序：原来那六张在前，其余按控制台顺序。
@@ -428,7 +467,8 @@ impl PreopenSettings {
                 None
             } else {
                 Some(cards_of(&picked).ok_or_else(|| {
-                    format!("PREOPEN_WEEKEND_MARKETS（周末挂哪几张卡）只能是 {}（逗号分隔）、all 或 none", sorted_shorts())
+                    let what = fault(unknown(&picked).into_iter().collect());
+                    format!("{what}PREOPEN_WEEKEND_MARKETS（周末挂哪几张卡）只能是 {}（逗号分隔）、all 或 none", sorted_shorts())
                 })?)
             };
         if let Some(pick) = weekend_pick {
@@ -474,8 +514,9 @@ impl PreopenSettings {
                 vec![]
             };
             if !whole_ladder.is_empty() && bad_ladder(&whole_ladder) {
+                let what = ladder_fault(&whole_ladder);
                 return Err(format!(
-                    "PREOPEN_{stem}_LEVELS（{name}自己的价格档位，含第一档）至多 {MAX_LEVELS} 档，每档价格 1～50¢、份数 1～500、\
+                    "{what}PREOPEN_{stem}_LEVELS（{name}自己的价格档位，含第一档）至多 {MAX_LEVELS} 档，每档价格 1～50¢、份数 1～500、\
                      每边不少于 $1，价格逐档递减；空 = 跟所有卡一样"
                 ));
             }
@@ -498,8 +539,9 @@ impl PreopenSettings {
                 mine.extend(o_deep.clone().unwrap_or_else(|| base[1..].to_vec()));
                 if o_cents < 0 || o_shares < 0 || bad_ladder(&mine) {
                     let whole = mine.iter().map(|(c, n)| format!("{c}x{n}")).collect::<Vec<_>>().join(",");
+                    let what = ladder_fault(&mine);
                     return Err(format!(
-                        "{name}的价格档位合起来是 {whole}（第一档 = “{name}：第一档价格” × “第一档每边份数”，0 = 跟所有卡一样；\
+                        "{what}{name}的价格档位合起来是 {whole}（第一档 = “{name}：第一档价格” × “第一档每边份数”，0 = 跟所有卡一样；\
                          后面的 = “{name}：更深的价格档位”，留空 = 跟所有卡一样、none = 不挂）：至多 {MAX_LEVELS} 档，每档价格 1～50¢、\
                          份数 1～500、每边不少于 $1，价格要逐档递减——第一档不比后面的档高时，把“更深的价格档位”也单独填上"
                     ));
@@ -524,8 +566,12 @@ impl PreopenSettings {
             return Err("PREOPEN_OPEN_QUIET_MINUTES 0～120（开盘后第一场固定不挂，这里只能再加长；0 按 15 算）".into());
         }
         if bad_ladder(&levels) || !(3..=ahead).contains(&deep_ahead) {
+            let mut what = ladder_fault(&levels);
+            if what.is_empty() {
+                what = fault(vec![format!("更深的档提前 {deep_ahead} 分钟，第一档提前 {ahead} 分钟")]);
+            }
             return Err(format!(
-                "PREOPEN_LEVELS 连第一档至多 {MAX_LEVELS} 档，每档价格 1～50¢、份数 1～500、每边不少于 $1，价格要比第一档低、逐档递减；\
+                "{what}PREOPEN_LEVELS 连第一档至多 {MAX_LEVELS} 档，每档价格 1～50¢、份数 1～500、每边不少于 $1，价格要比第一档低、逐档递减；\
                  PREOPEN_DEEP_AHEAD_MINUTES 3～PREOPEN_AHEAD_MINUTES（0 = 和第一档一样）"
             ));
         }
@@ -534,8 +580,19 @@ impl PreopenSettings {
             _ => {
                 let mut keys: Vec<&str> = CARDS.iter().map(|c| c.key).collect();
                 keys.sort_unstable();
+                let mut what: Vec<String> = unknown(&wanted).filter(|_| markets.is_none()).into_iter().collect();
+                for (bad, name, now) in [
+                    (!(1000..=60_000).contains(&poll_ms), "PREOPEN_POLL_SECONDS", get(env, "PREOPEN_POLL_SECONDS", "")),
+                    (cap.0 < 0 || cap.0 > 1_000_000 * WEI, "PREOPEN_MAX_OPEN_USD", get(env, "PREOPEN_MAX_OPEN_USD", "")),
+                    (!(3..=1440).contains(&ahead), "PREOPEN_AHEAD_MINUTES", get(env, "PREOPEN_AHEAD_MINUTES", "")),
+                ] {
+                    if bad {
+                        what.push(format!("{name} 现在是 {now}"));
+                    }
+                }
+                let what = fault(what);
                 return Err(format!(
-                    "PREOPEN_POLL_SECONDS 1～60、PREOPEN_MAX_OPEN_USD 0～1000000（0 = 不限）、PREOPEN_PRICE_CENTS 1～50、PREOPEN_SHARES 1～500（每边不少于 \
+                    "{what}PREOPEN_POLL_SECONDS 1～60、PREOPEN_MAX_OPEN_USD 0～1000000（0 = 不限）、PREOPEN_PRICE_CENTS 1～50、PREOPEN_SHARES 1～500（每边不少于 \
                      Predict 最小订单 $1）、PREOPEN_AHEAD_MINUTES 3～1440、PREOPEN_MARKETS 只能是 {}、all 或 none",
                     keys.join("、")
                 ));

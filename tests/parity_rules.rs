@@ -145,7 +145,9 @@ fn settings_are_parsed_alike() {
                 good += 1;
             }
             Err(e) => {
-                assert_eq!(p.get("error").and_then(Value::as_str), Some(e.as_str()), "{}", p["env"]);
+                // 前面可以多说一句具体哪里不对，后面的规则和原项目一字不差
+                let want = p.get("error").and_then(Value::as_str).unwrap_or_else(|| panic!("原项目接受、这边拒绝：{e}"));
+                assert!(e == want || e.ends_with(&format!("。规则：{want}")), "{}\n{e}\n{want}", p["env"]);
                 bad += 1;
             }
         }

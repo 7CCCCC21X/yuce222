@@ -344,8 +344,8 @@ impl Sweeps {
     /// 计划时刻到请求写进套接字。
     pub(super) fn note_drift(eng: &Engine, planned: i64, trip: &Trip) {
         if planned > 0 {
-            eng.metrics.record_us(Stage::CancelDrift, eng.clock.at(trip.wire) - planned * 1000);
-            eng.metrics.record_us(Stage::CancelDone, eng.clock.at(trip.done) - planned * 1000);
+            eng.metrics.record_us(Stage::CancelDrift, eng.clock.late_us(planned, trip.wire));
+            eng.metrics.record_us(Stage::CancelDone, eng.clock.late_us(planned, trip.done));
         }
     }
 }

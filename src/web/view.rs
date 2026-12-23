@@ -86,6 +86,8 @@ pub fn unplaced(eng: &Engine) -> Vec<Unplaced> {
     let skipped: HashMap<String, String> = eng.disc.skipped().into_iter().map(|(k, _, why)| (k, why)).collect();
     let hold = eng.hold().unwrap_or_default();
     let mut out = vec![];
+    // 是不是已经在排队，要等放开账本的锁再问队列
+    let mut queued: Vec<(usize, String)> = vec![];
     for part in eng.disc.windows(eng, &live).chunks(64) {
         let listed: Vec<bool> = part.iter().map(|(c, start)| *start <= eng.disc.listed(*c)).collect();
         let mut st = eng.lock();
@@ -127,9 +129,15 @@ pub fn unplaced(eng: &Engine) -> Vec<Unplaced> {
                 add(waiting as usize, "撤单后等核对成交".into());
             } else if !wanted.is_empty() {
                 let why = skipped.get(&slug).cloned().or_else(|| (!hold.is_empty()).then(|| hold.clone()));
-                add(wanted.len(), why.unwrap_or_else(|| if eng.queue.has(&wanted[0].0) { "排队下单中".into() } else { "等下一轮补挂".into() }));
+                add(wanted.len(), why.unwrap_or_default());
+                if out.last().is_some_and(|x| x.why.is_empty()) {
+                    queued.push((out.len() - 1, wanted[0].0.clone()));
+                }
             }
         }
+    }
+    for (i, key) in queued {
+        out[i].why = eng.queue.why(&key).unwrap_or_else(|| "等下一轮补挂".into());
     }
     out
 }

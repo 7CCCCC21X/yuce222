@@ -95,6 +95,8 @@ async function doAct(name, btn, extra = {}, words) {
 }
 
 // --- 图 -------------------------------------------------------------------------------------------------------------------
+/** 图的宽度跟着页面走，字号不会被放大。 */
+const wide = () => Math.max(300, ($(".main")?.clientWidth || 760) - ($(".main")?.clientWidth < 860 ? 50 : 74));
 function nice(max) { if (max <= 0) return 1; const p = 10 ** Math.floor(Math.log10(max)); for (const k of [1, 2, 2.5, 5, 10]) if (k * p >= max) return k * p; return 10 * p; }
 const axis = v => (v < 0 ? "-$" : "$") + (Math.abs(v) >= 10000 ? Math.abs(v / 1000).toLocaleString("en-US") + "K" : Math.abs(v).toLocaleString("en-US"));
 
@@ -108,8 +110,8 @@ function hover(box, tip, x, y, value, label) {
 
 /** 盈亏柱：0 线以上绿、以下红，数值带正负号；悬停或用键盘移到柱子上看明细。 */
 function columns(rows, label) {
-  if (!rows.length) return h("div", { className: "empty" }, "还没有");
-  const W = 720, H = 210, L = 54, B = 24, T = 14, top = Math.max(0, ...rows.map(r => r.v)), low = Math.min(0, ...rows.map(r => r.v));
+  if (!rows.some(r => Math.abs(r.v) > .004)) return h("div", { className: "empty" }, "还没有结算的盈亏");
+  const W = wide(), H = 210, L = 54, B = 24, T = 14, top = Math.max(0, ...rows.map(r => r.v)), low = Math.min(0, ...rows.map(r => r.v));
   const up = top > 0 ? nice(top) : 0, dn = low < 0 ? nice(-low) : 0, all = up + dn || 1, y = v => T + (up - v) / all * (H - T - B);
   const slot = (W - L) / rows.length, bw = Math.min(24, Math.max(3, slot - 2)), box = h("div", { className: "chart" }), tip = h("div", { className: "tip", hidden: true });
   const every = Math.ceil(rows.length / Math.max(4, Math.floor(W / 78)));
@@ -130,12 +132,12 @@ function columns(rows, label) {
 /** 累计盈亏线：竖线跟着指针走，读最近的一天。 */
 function line(rows, label) {
   if (rows.length < 2) return h("div", { className: "empty" }, "至少要有两天的数据");
-  const W = 720, H = 190, L = 54, R = 66, B = 24, T = 14, vs = rows.map(r => r.v), up = Math.max(0, ...vs) > 0 ? nice(Math.max(...vs)) : 0, dn = Math.min(0, ...vs) < 0 ? nice(-Math.min(...vs)) : 0, all = up + dn || 1;
+  const W = wide(), H = 190, L = 54, R = 72, B = 24, T = 14, vs = rows.map(r => r.v), up = Math.max(0, ...vs) > 0 ? nice(Math.max(...vs)) : 0, dn = Math.min(0, ...vs) < 0 ? nice(-Math.min(...vs)) : 0, all = up + dn || 1;
   const x = i => L + i / (rows.length - 1) * (W - L - R), y = v => T + (up - v) / all * (H - T - B), box = h("div", { className: "chart", tabindex: 0 }), tip = h("div", { className: "tip", hidden: true });
   const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": label }), cross = s("line", { class: "cross", y1: T, y2: H - B, visibility: "hidden" }), pt = s("circle", { class: "pt", r: 4.5 });
   for (const v of [...new Set([up, 0, -dn])]) svg.append(s("line", { class: v === 0 ? "ax" : "gr", x1: L, x2: W - R, y1: y(v), y2: y(v) }), s("text", { x: L - 7, y: y(v) + 4, "text-anchor": "end" }, axis(v)));
   svg.append(s("path", { class: "ln", d: rows.map((r, i) => (i ? "L" : "M") + x(i).toFixed(1) + "," + y(r.v).toFixed(1)).join("") }), cross, pt);
-  const end = rows.length - 1, every = Math.ceil(rows.length / 8);
+  const end = rows.length - 1, every = Math.ceil(rows.length / Math.max(3, Math.floor(W / 90)));
   rows.forEach((r, i) => { if (i % every === 0) svg.append(s("text", { x: x(i), y: H - 6, "text-anchor": "middle" }, r.short || r.name)); });
   svg.append(s("text", { class: "val", x: x(end) + 9, y: y(vs[end]) + 4 }, signed(vs[end])));
   let on = end;
@@ -158,7 +160,11 @@ function pnlBars(rows) {
 
 // --- 页面 -----------------------------------------------------------------------------------------------------------------
 const STATE = { prepared: "", placing: "", open: "", unknown: "warn", rejected: "bad", not_sent: "warn", not_found: "", removed: "", final: "" };
-const leg = l => l ? h("span", { title: l.error || l.refused || l.hash }, h("span", { className: cls("tag", STATE[l.key]) }, l.state), n(l.filled) > 0 && h("span", { className: "num" }, " 成交 " + l.filled)) : "—";
+const leg = (l, shares) => {
+  if (!l) return "—";
+  const got = n(l.filled), full = got > 0 && got >= n(shares);
+  return h("span", { title: l.error || l.refused || l.hash }, h("span", { className: cls("tag", full ? "live" : STATE[l.key]) }, full ? "全部成交" : l.key === "final" && got > 0 ? "部分成交" : l.state), got > 0 && h("span", { className: "num nowrap" }, ` ${l.filled} 份`));
+};
 const seen = (name, x, hint) => tile(name, x ? ms(x.ms) : "—", x ? `${at(x.at, F.clock)} ${x.name}（${x.note}）` : hint);
 
 const PAGES = {
@@ -171,6 +177,7 @@ const PAGES = {
       return [
         head("运行总览", h("span", { className: "muted small" }, `北京时间 ${at(o.now, F.full)}　已运行 ${span((o.now - o.started) / 1000)}`)),
         h("div", { className: "stack" },
+          o.mode.level === "stop" && !o.mode.paused && h("div", { className: "note bad row spread" }, "现在不挂单：" + o.mode.why, h("a", { href: "#risk" }, "看原因")),
           a.strangers > 0 && o.mode.why.includes("旧机器人") && h("div", { className: "note warn row spread" }, o.mode.why, h("a", { href: "#risk" }, "去处理")),
           h("div", { className: "grid tiles" },
             tile(a.dry ? "模拟余额" : "账户余额", usd(a.balance), a.dry ? "模拟运行，不碰真实账户" : a.age_s === null ? (a.failed || "还没读到") : `可用 ${usd(a.usable)}，${a.age_s} 秒前读到${a.bnb !== null ? `，BNB ${a.bnb.toFixed(4)}` : ""}`),
@@ -186,7 +193,7 @@ const PAGES = {
             card(["接口额度", h("a", { className: "small", href: "#limits" }, "详细")], buckets),
             card(["异常订单", h("span", { className: "small muted" }, o.abnormal.length ? o.abnormal.length + " 条" : "")], o.abnormal.length ? o.abnormal.map(x => h("div", { className: "row spread" }, h("span", {}, `${x.name} 第 ${x.level} 档`), h("span", { className: "small warned" }, x.why + "：" + x.states.join("、")))) : h("div", { className: "empty" }, "没有"))),
           card(["已发布但没挂的场次", o.unplaced.count > o.unplaced.rows.length && h("span", { className: "small muted" }, `只列前 ${o.unplaced.rows.length} 场`)],
-            table(["场次", ">缺几档", "原因"], o.unplaced.rows.map(x => h("tr", {}, td(x.name), tdr(x.levels), td(x.why))), "该挂的都挂上了")),
+            table(["场次", ">缺几档", "原因"], o.unplaced.rows.map(x => h("tr", {}, td(x.name), tdr(x.levels), td(x.why))), o.mode.level === "stop" ? "现在停着，不列" : "该挂的都挂上了")),
           h("div", { className: "grid two" },
             card("服务器", h("div", { className: "stack" }, ["本程序 CPU", `${sys.cpu.toFixed(1)}%`, "整机 CPU", `${sys.host_cpu.toFixed(0)}%（${sys.cores} 核，负载 ${sys.load.toFixed(2)}）`, "内存", `本程序 ${sys.memory_mb.toFixed(0)} MB，整机 ${sys.host_memory_used.toFixed(0)}%`, "网络", `收 ${sys.rx_kbps.toFixed(1)} KB/s，发 ${sys.tx_kbps.toFixed(1)} KB/s`, "磁盘剩余", `${sys.disk_free_gb.toFixed(1)} GB`].reduce((r, x, i, all) => i % 2 ? r : [...r, h("div", { className: "row spread" }, h("span", { className: "muted" }, x), h("span", { className: "num" }, all[i + 1]))], []))),
             card(["最近提醒", h("a", { className: "small", href: "#logs" }, "全部")], o.notes.length ? o.notes.map(x => h("div", { className: "set" }, h("div", { className: "small dim" }, at(x.at, F.full)), h("div", { className: "lines" }, x.text))) : h("div", { className: "empty" }, "没有")))),
@@ -201,7 +208,7 @@ const PAGES = {
       const now = S.ov?.now || Date.now(), tabs = [["active", "挂着的"], ["closing", "撤单、核对中"], ["all", "全部记录"]];
       return [head("当前挂单", h("span", { className: "muted small" }, `${count(o.total)} 档，占用 ${usd(o.usd)}`)), filters(q, tabs, "view", "active"),
         card(null, table(["场次", ">档", ">价格 × 份数", "涨", "跌", "撤单时间", "状态", ""], o.rows.map(r => h("tr", {},
-          td(r.name, h("div", { className: "small dim" }, r.window, r.v2 && " 新协议")), tdr(r.level), tdr(`${r.price}¢ × ${r.shares}`), td(leg(r.up)), td(leg(r.down)),
+          td(r.name, h("div", { className: "small dim" }, r.window, r.v2 && " 新协议")), tdr(r.level), tdr(`${r.price}¢ × ${r.shares}`), td(leg(r.up, r.shares)), td(leg(r.down, r.shares)),
           td(at(r.cancel, F.full), r.active && h("div", { className: "small dim" }, `还有 ${span((r.cancel - now) / 1000)}`)),
           td(r.active ? "挂着" : r.accounted ? "已结清" : "核对中", r.reason && h("div", { className: "small dim" }, r.reason), r.stuck && h("div", { className: "small warned" }, "很久没结清")),
           td(r.active && S.me.admin && h("button", { className: "btn small", onclick: e => doAct("cancel", e.target, { slug: r.slug }, { title: "撤掉这一档？", text: `${r.name} 第 ${r.level} 档，两边各 ${r.price}¢ × ${r.shares}。没有暂停的话随后会按设置重新挂，排队位置从头排。` }) }, "撤"))))), pager(o, q))];
@@ -225,7 +232,7 @@ const PAGES = {
     render(r, q) {
       const t = r.total, days = [...r.days].reverse(), sum = { v: 0 };
       const cols = ["", ">档数", ">成交场", ">已结算", ">赢 / 输", ">盈亏", ">预期", ">偏离", ">返佣预估"], z = x => x === null ? "—" : x.toFixed(1) + "σ";
-      const body = list => list.map(x => h("tr", {}, td(x.name), tdr(count(x.records)), tdr(x.filled_windows), tdr(x.settled), tdr(`${x.wins} / ${x.losses}`), tdr(money(x.pnl)), tdr(signed(x.ev)), tdr(z(x.z)), tdr(usd(x.rebate))));
+      const body = list => list.map(x => h("tr", {}, td(h("span", { className: "nowrap" }, x.name)), tdr(count(x.records)), tdr(x.filled_windows), tdr(x.settled), tdr(`${x.wins} / ${x.losses}`), tdr(money(x.pnl)), tdr(signed(x.ev)), tdr(z(x.z)), tdr(usd(x.rebate))));
       const cum = days.map(x => ({ name: x.name, short: x.name.slice(5), v: sum.v += x.pnl }));
       return [head("盈亏和历史复盘"),
         h("div", { className: "row", css: { marginBottom: "14px" } }, seg([["1", "今天"], ["2", "昨天"], ["7", "近 7 天"], ["30", "近 30 天"], ["all", "全部"]], q.range || "7", v => go({ ...q, range: v })), seg([["", "每天"], ["weekday", "工作日"], ["weekend", "周末"]], q.week || "", v => go({ ...q, week: v })), pickCard(q)),
@@ -237,10 +244,10 @@ const PAGES = {
           cum.length > 1 && card("累计盈亏", line(cum, "累计盈亏")),
           card("按市场", table(["市场", ...cols.slice(1)], body(r.cards))), card("按价格档位", table(["价格 × 份数", ...cols.slice(1)], body(r.levels))),
           card("按开场钟点（北京时间）", columns(r.hours.map(x => ({ name: x.name, short: x.key, v: x.pnl, tip: `${x.name} 开始，赢 ${x.wins} 输 ${x.losses}` })), "按开场钟点的盈亏"), table(["钟点", ...cols.slice(1)], body(r.hours))),
+          card("每天明细", table(["日期", ...cols.slice(1)], body(r.days.slice(0, 60)))), card("周末和工作日", table(["", ...cols.slice(1)], body(r.week))),
           h("div", { className: "grid two" },
             card("多早成交的", table(["第一次看到成交", ">场", ">盈亏", ">只成交一边", ">赢"], r.leads.map(x => h("tr", {}, td(x.name), tdr(x.settled), tdr(money(x.pnl)), tdr(x.one), tdr(x.one_won))))),
-            card("如果早一点撤单", h("p", { className: "small dim" }, "只算记下了成交时刻的已结算场次；时刻是机器人第一次看到的，比真实成交晚几秒。"), table(["撤单时间", ">还会成交", ">盈亏", ">避开的盈亏"], r.cuts.map(x => h("tr", {}, td(`开场前 ${x.seconds < 120 ? x.seconds + " 秒" : x.seconds / 60 + " 分钟"}`), tdr(x.kept), tdr(money(x.pnl)), tdr(signed(x.avoided)))))),
-            card("周末和工作日", table(["", ...cols.slice(1)], body(r.week))), card("每天明细", table(["日期", ...cols.slice(1)], body(r.days.slice(0, 60)))))),
+            card("如果早一点撤单", h("p", { className: "small dim" }, "只算记下了成交时刻的已结算场次；时刻是机器人第一次看到的，比真实成交晚几秒。"), table(["撤单时间", ">还会成交", ">盈亏", ">避开的盈亏"], r.cuts.map(x => h("tr", {}, td(`开场前 ${x.seconds < 120 ? x.seconds + " 秒" : x.seconds / 60 + " 分钟"}`), tdr(x.kept), tdr(money(x.pnl)), tdr(signed(x.avoided)))))))),
       ];
     },
   },
@@ -303,8 +310,8 @@ const PAGES = {
         h("div", { className: "grid tiles" },
           tile("今日已结算", signed(o.pnl), "北京时间 0 点重新算", tone(o.pnl)), tile("预挂当日止损线", n(o.line) ? usd(o.line) : "不设", left(o.line, o.loss), o.loss && "down"), tile("账户当日停机线", n(o.cap) ? usd(o.cap) : "不限", left(o.cap, o.kill), o.kill && "down"),
           tile("已预留资金", usd(o.reserved), n(o.limit) ? [meter(n(o.reserved) / n(o.limit)), "上限 " + usd(o.limit)] : "没有设上限"), tile("可用余额", usd(o.usable), `单笔上限 ${usd(o.max_order)}`)),
-        card("各市场今天", table(["市场", ">今天已结算", ">止损线", "状态"], o.cards.map(c => h("tr", {}, td(c.name), tdr(money(c.pnl)), tdr(n(c.line) ? usd(c.line) : "不设"), td(c.stopped ? h("span", { className: "tag bad" }, `${at(c.stopped)} 止损停挂`) : c.hold ? h("span", { className: "tag warn" }, c.hold) : h("span", { className: "muted" }, "正常")))))),
-        card("总的线", settingsOf(o.st, "risk", (k, x) => !x.card)), card(["每张卡自己的止损线", h("span", { className: "small muted" }, "0 = 跟所有卡一样，off = 不停这张卡")], h("div", { className: "grid two" }, o.st.settings.filter(x => x.card && x.page === "risk").map(field))),
+        card("总的线", settingsOf(o.st, "risk", (k, x) => !x.card)),
+        card(["各市场今天和自己的止损线", h("span", { className: "small muted" }, "自己的线：留空 = 跟“每张卡的当日止损线”一样，off = 不停这张卡")], stopLines(o)),
         card("授权额度", o.allowance.length ? table(["交易所", ">额度", "读到"], o.allowance.map(a => h("tr", {}, td(a.name), tdr(a.usd), td(at(a.at, F.full))))) : h("div", { className: "empty" }, o.dry ? "模拟运行不读授权" : "还没读过（第一次下单前读）"), o.allowance_note && h("p", { className: "small warned" }, o.allowance_note), h("p", { className: "small dim" }, "授权只能在服务器上用命令 predict-preopen approve 手动确认，控制台不能发起。")))];
     },
   },
@@ -349,6 +356,17 @@ const PAGES = {
     },
   },
 };
+/** 每张卡一行：今天的盈亏、生效的线、自己的线。开着的卡排在前面。 */
+function stopLines(o) {
+  const now = Object.fromEntries(o.cards.map(c => [c.key, c])), list = o.st.settings.filter(x => x.card && x.page === "risk");
+  return table(["市场", ">今天已结算", ">生效的线", "自己的线（$）", "状态"], [...list.filter(x => now[x.card]), ...list.filter(x => !now[x.card])].map(x => {
+    const c = now[x.card], v = value(x), own = h("input", { className: "in", css: { width: "104px" }, value: v === "0" ? "" : v, placeholder: "跟共用的", "aria-label": x.label, onchange: () => draft(x.key, own.value.trim() || "0") });
+    own.dataset.keep = x.key;
+    return h("tr", { className: c ? "" : "dim" }, td(x.label.split("：")[0]), tdr(c ? money(c.pnl) : "—"), tdr(c ? n(c.line) ? usd(c.line) : "不设" : "—"), td(own, x.key in S.drafts && h("span", { className: "small warned" }, " 未保存")),
+      td(!c ? "没开" : c.stopped ? h("span", { className: "tag bad" }, `${at(c.stopped)} 止损停挂`) : c.hold ? h("span", { className: "tag warn" }, c.hold) : h("span", { className: "muted" }, "正常")));
+  }));
+}
+
 const ORDER = [["看", "监控"], ["设", "设置"], ["控", "风控和系统"]];
 
 async function foreign(btn, how, k) {
@@ -366,7 +384,7 @@ function pickCard(q) {
 }
 const filters = (q, tabs, name, first) => h("div", { className: "row", css: { marginBottom: "14px" } }, tabs && seg(tabs, q[name] || first, v => go({ ...q, [name]: v, page: 0 })), pickCard(q), search(q));
 function pager(o, q) { const last = Math.ceil(o.total / o.size) - 1, p = Number(q.page || 0); return last > 0 && h("div", { className: "row spread", css: { marginTop: "10px" } }, h("button", { className: "btn small", disabled: p <= 0, onclick: () => go({ ...q, page: p - 1 }) }, "上一页"), h("span", { className: "muted small" }, `第 ${p + 1} / ${last + 1} 页`), h("button", { className: "btn small", disabled: p >= last, onclick: () => go({ ...q, page: p + 1 }) }, "下一页")); }
-function reach(r) { const today = dayOf(Date.now()), back = k => dayOf(Date.now() - k * 864e5); return r === "2" ? [back(1), back(1)] : r === "all" ? ["", today] : [back(Number(r) - 1), today]; }
+function reach(r) { const now = S.ov?.now || Date.now(), today = dayOf(now), back = k => dayOf(now - k * 864e5); return r === "2" ? [back(1), back(1)] : r === "all" ? ["", today] : [back(Number(r) - 1), today]; }
 
 // --- 设置表单 -------------------------------------------------------------------------------------------------------------
 const byKey = st => Object.fromEntries(st.settings.map(x => [x.key, x]));
@@ -514,6 +532,8 @@ async function start() {
 }
 
 addEventListener("hashchange", () => { if (S.me) route(); });
+let sized = 0;
+addEventListener("resize", () => { clearTimeout(sized); sized = setTimeout(() => { if (S.page === "review") paint(); }, 200); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden && S.me) refresh(); });
 addEventListener("beforeunload", e => { if (Object.keys(S.drafts).length) e.preventDefault(); });
 api("/api/me").then(m => { S.me = m; start(); }, () => { if (!$(".login")) login(); });

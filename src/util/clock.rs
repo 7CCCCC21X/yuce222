@@ -108,6 +108,12 @@ impl Clock {
         self.0.base + Duration::from_nanos(nanos)
     }
 
+    /// 比计划时刻（UTC 毫秒）晚了多少现实微秒；早了是负数。
+    pub fn late_us(&self, planned_ms: i64, t: Instant) -> i64 {
+        let us = self.at(t) - planned_ms * 1000;
+        if self.0.speed == 1.0 { us } else { (us as f64 / self.0.speed) as i64 }
+    }
+
     /// 时钟上的一段时间在现实里有多长。
     pub fn real(&self, d: Duration) -> Duration {
         if self.0.speed == 1.0 {

@@ -2,9 +2,11 @@
 //!
 //! 用法：cargo run --release --example stress -- <场景> [张数]
 //!   cancel N   先挂满约 N 张，再量零散到点和 800 张同一刻到点的撤单
-//!   listing    29 张卡同时发布，量发现到双边挂上
-//!   pause N    约 N 张挂单一次全部撤掉
+//!   sparse N   约 N 张挂着、按官方限额，每 2.5 秒才到点一场（平时撤单就是这样：之前连接都闲着）
+//!   listing    全部卡同时发布，量发现到双边挂上
+//!   pause N    约 N 张挂单一次全部撤掉，先不限额、再按官方限额
 //!   quiet S    挂满后静置 S 秒，看 CPU 和内存
+//!   soak S [倍速] [种子]   加速长跑 S 秒：随机成交、随机故障、中途杀进程，结束时逐单核对
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -12,7 +14,8 @@ mod common;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use common::rig::{env, Opts, Rig};
+use common::life::{audit, Life};
+use common::rig::{env, Opts, Rig, NOON};
 use preopen::metrics::Stage;
 use preopen::util::time::Date;
 
@@ -73,10 +76,18 @@ fn main() {
     let n: usize = args.get(1).and_then(|x| x.parse().ok()).unwrap_or(1000);
     match args.first().map(String::as_str) {
         Some("cancel") => cancel(n),
+        Some("sparse") => sparse(n),
         Some("listing") => listing(),
-        Some("pause") => pause(n),
+        Some("pause") => {
+            pause(n, false);
+            pause(n, true);
+        }
         Some("quiet") => quiet(n as u64),
-        _ => println!("场景：cancel N | listing | pause N | quiet 秒"),
+        Some("soak") => {
+            let num = |i: usize, d: u64| args.get(i).and_then(|x| x.parse().ok()).unwrap_or(d);
+            soak(n as u64, num(2, 200) as f64, num(3, 1));
+        }
+        _ => println!("场景：cancel N | sparse N | listing | pause N | quiet 秒 | soak 秒 [倍速] [种子]"),
     }
 }
 
@@ -158,15 +169,58 @@ fn listing() {
     println!("内存 {:.0} MB", memory_mb());
 }
 
-/// 一次全部撤掉。
-fn pause(n: usize) {
+/// 官方限额：每分钟 500 / 250 次，下单撤单合计每秒 40 次。
+const OFFICIAL: (u32, u32, u32) = (500, 250, 40);
+
+/// 平时的样子：一场一场到点，中间几秒什么都不发。
+fn sparse(n: usize) {
     let r = filled(n, utc(12, 0, 30), &[]);
+    let e = r.eng();
+    r.wait("快照", 30, || e.hold().is_none());
+    *r.sim.limits.lock() = OFFICIAL;
+    std::thread::sleep(Duration::from_secs(3));
+    // 一场 = 三张卡、每张卡全部档
+    let mut windows: std::collections::BTreeMap<i64, Vec<u64>> = Default::default();
+    for (id, p) in e.lock().book.active() {
+        windows.entry(p.start_ms).or_default().push(id);
+    }
+    let from = e.now() + 1_500;
+    let picked: Vec<Vec<u64>> = windows.into_values().rev().take(20).collect();
+    let orders = picked[0].len() * 2;
+    {
+        let mut st = e.lock();
+        for (i, ids) in picked.iter().enumerate() {
+            for id in ids {
+                st.book.edit(*id, |p| p.cancel_ms = from + i as i64 * 2_500);
+            }
+        }
+    }
+    e.bells.cancel.notify_one();
+    r.until(from + 20 * 2_500 + 500);
+    println!("\n每 2.5 秒到点一场（{orders} 张），共 20 场，按官方限额：");
+    table(&r, &[Stage::CancelTimer, Stage::CancelDrift, Stage::CancelAnswer, Stage::CancelDone]);
+}
+
+/// 一次全部撤掉。
+fn pause(n: usize, official: bool) {
+    let r = filled(n, utc(12, 0, 30), if official { &[("PREDICT_RATE_PER_MIN", "0")] } else { &[] });
+    if official {
+        *r.sim.limits.lock() = OFFICIAL;
+        std::thread::sleep(Duration::from_secs(4)); // 让程序从应答头里读到限额
+    }
     let had = r.sim.open().len();
     let began = Instant::now();
     let said = r.block(r.app().control.pause("压力测试"));
     let asked = began.elapsed();
-    r.wait("全部撤掉", 60, || r.sim.open().is_empty());
-    println!("{had} 张：命令 {:.2} 秒返回，全部撤完 {:.2} 秒，{} 个撤单请求。{said}", asked.as_secs_f64(), began.elapsed().as_secs_f64(), r.sim.seen("remove").len());
+    r.wait("全部撤掉", 90, || r.sim.open().is_empty());
+    println!(
+        "{}：{had} 张，命令 {:.2} 秒返回，全部撤完 {:.2} 秒，{} 个撤单请求，被限流 {} 次。{said}",
+        if official { "按官方限额" } else { "不限额" },
+        asked.as_secs_f64(),
+        began.elapsed().as_secs_f64(),
+        r.sim.seen("remove").len(),
+        r.sim.st.lock().limited
+    );
 }
 
 /// 挂满以后什么都不发生时的开销。
@@ -177,4 +231,59 @@ fn quiet(secs: u64) {
     let (cpu, mem, t) = (cpu_seconds(), memory_mb(), Instant::now());
     std::thread::sleep(Duration::from_secs(secs));
     println!("{} 张挂着，{secs} 秒：CPU 平均 {:.1}%（含模拟交易所），内存 {mem:.0} → {:.0} MB，任务 {} 个", r.sim.open().len(), (cpu_seconds() - cpu) / t.elapsed().as_secs_f64() * 100.0, memory_mb(), r.eng().tasks_running());
+}
+
+/// 加速长跑：随机成交和故障、中途被杀三次；最后停止新挂、等全部结清，逐单和交易所核对。
+fn soak(secs: u64, speed: f64, seed: u64) {
+    let e = env(&[("PREOPEN_MARKETS", "btc5,eth5,bnb5,btc,eth,bnb"), ("PREOPEN_LEVELS", "48x10,47x10"), ("PREOPEN_AHEAD_MINUTES", "60"), ("LIVE_MAX_ORDER_USD", "100")]);
+    let mut r = Rig::new(Opts { at: NOON, speed, lag_ms: 5_000, ahead_min: 60, env: e });
+    r.sim.latency_us.store(1_000, Ordering::Relaxed);
+    let mut life = Life::new(seed, 2, 150);
+    let began = Instant::now();
+    let (mut crashes, mut early) = (0, 0.0);
+    while began.elapsed() < Duration::from_secs(secs) {
+        life.step(&r.sim);
+        std::thread::sleep(Duration::from_millis(40));
+        let part = began.elapsed().as_secs_f64() / secs as f64;
+        if crashes < 3 && part > 0.25 * (crashes + 1) as f64 {
+            crashes += 1;
+            if crashes == 1 {
+                early = memory_mb();
+            }
+            r.crash();
+            r.start();
+        }
+    }
+    let grown = memory_mb();
+    r.sim.clear_faults();
+    life.trouble = 0;
+    // 停止新挂，等挂着的都到点、出结果、结清
+    let _ = r.block(r.app().control.pause("长跑收尾"));
+    let until = r.clock.now_ms() + 90 * MIN;
+    while r.clock.now_ms() < until && r.pairs().iter().any(|p| !p.accounted) {
+        life.step(&r.sim);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let a = audit(&r);
+    let hours = (r.clock.now_ms() - NOON) as f64 / 3_600_000.0;
+    let late = |q: f64| a.late.get(((a.late.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(0);
+    println!(
+        "长跑 {:.0} 秒，相当于 {hours:.1} 小时（{speed} 倍速，种子 {seed}）：{} 场市场、{} 张单、{} 张有成交、{} 次故障、{} 次限流、被杀 {crashes} 次、内部崩溃 {} 次",
+        began.elapsed().as_secs_f64(),
+        r.sim.st.lock().markets.len(),
+        a.orders,
+        a.filled,
+        life.faults,
+        r.sim.st.lock().limited,
+        r.eng().panics()
+    );
+    println!("  到点撤掉 {} 张，交易所确认比计划晚：中位 {}、P99 {}、最大 {} 毫秒（模拟时间，含加速放大）；等到签名到期的 {} 张", a.late.len(), late(0.5), late(0.99), late(1.0), a.expired);
+    println!("  结清 {} 张，盈亏 {:.2}（和交易所记录一致）；没结清 {} 档；内存 {early:.0} → {grown:.0} MB；任务 {} 个", a.settled, a.pnl, r.pairs().iter().filter(|p| !p.accounted).count(), r.eng().tasks_running());
+    if a.wrong.is_empty() {
+        println!("  逐单核对：没有不一致");
+    } else {
+        println!("  ❌ 不一致 {} 处：", a.wrong.len());
+        a.wrong.iter().take(20).for_each(|w| println!("    {w}"));
+        std::process::exit(1);
+    }
 }

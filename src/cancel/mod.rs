@@ -165,7 +165,7 @@ fn answered(eng: &Arc<Engine>, removed: &[String], noop: &[String], planned: i64
     }
     if !removed.is_empty() {
         let ms = if planned > 0 {
-            eng.clock.at(trip.done) as f64 / 1000.0 - planned as f64
+            eng.clock.late_us(planned, trip.done) as f64 / 1000.0
         } else {
             (trip.done - trip.wire).as_secs_f64() * 1000.0
         };
@@ -745,7 +745,7 @@ pub async fn run(eng: Arc<Engine>) {
                     biased;
                     fired = eng.timer.fired() => {
                         if let Some(r) = ready.take().filter(|x| x.at == at && x.rev == rev.load(Ordering::Acquire)) {
-                            eng.metrics.record_us(Stage::CancelTimer, eng.clock.at(fired) - at * 1000);
+                            eng.metrics.record_us(Stage::CancelTimer, eng.clock.late_us(at, fired));
                             fire(&eng, r).await;
                         }
                     }

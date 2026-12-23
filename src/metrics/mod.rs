@@ -47,7 +47,7 @@ stages! {
     PlaceWire => "下单写出", Local, "交给网络层到第一个字节写进套接字";
     PlaceAnswer => "下单应答", Remote, "写进套接字到读完应答";
     LocalPlace => "本地下单合计", Local, "拿到场次信息到请求写进套接字，不含等接口额度";
-    SeenToPlaced => "查到到双边挂上", Total, "读到新场次到两边都确认挂上";
+    SeenToPlaced => "查到到双边挂上", Total, "读到新场次到第一档两边都确认挂上（更深的档故意晚几秒，不算）";
     CancelDrift => "撤单调度误差", Local, "计划撤单时刻到请求写进套接字";
     CancelTimer => "撤单定时误差", Local, "计划撤单时刻到定时器触发";
     CancelAnswer => "撤单应答", Remote, "撤单请求写进套接字到读完应答";

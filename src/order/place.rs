@@ -82,6 +82,8 @@ struct Inner {
     keys: HashSet<String>,
     /// 等余额的：键 → （时刻, 原因, 场次名）。
     room: HashMap<String, (i64, String, String)>,
+    /// 停放着的为什么在等。
+    why: HashMap<String, String>,
     running: usize,
     fresh_running: usize,
 }
@@ -102,6 +104,11 @@ pub struct QueueStatus {
 impl Queue {
     pub fn has(&self, key: &str) -> bool {
         self.0.lock().keys.contains(key)
+    }
+    /// 这一档在排队的话，在等什么。
+    pub fn why(&self, key: &str) -> Option<String> {
+        let q = self.0.lock();
+        q.keys.contains(key).then(|| q.why.get(key).cloned().unwrap_or_else(|| "排队下单中".into()))
     }
     pub fn len(&self) -> usize {
         let q = self.0.lock();
@@ -133,6 +140,7 @@ impl Queue {
         q.ready.clear();
         q.parked.clear();
         q.room.clear();
+        q.why.clear();
     }
 
     fn park(&self, c: Candidate, until: i64) {
@@ -188,6 +196,7 @@ impl Engine {
             if now_first && q.fresh_running < FRESH_PARALLEL {
                 q.fresh_running += 1;
             } else if c.fresh && c.level > 0 {
+                q.why.insert(c.key.clone(), "更深的档晚几秒挂，让第一档先走".into());
                 q.parked.insert((self.now() + FRESH_DEEP_WAIT_MS, c.key.clone()), c);
                 drop(q);
                 self.bells.place.notify_one();
@@ -210,6 +219,7 @@ impl Engine {
                 Ok(Done::Finished) => None,
                 Ok(Done::Again(ms)) => Some(ms),
                 Err(why) => {
+                    me.queue.0.lock().why.insert(key.clone(), format!("上次没成（{}），马上再试", crate::util::text::brief(&why, 60)));
                     me.note_error(format!("挂单 {} 第 {} 档：{why}", c.listing.slug, c.level + 1));
                     Some(ERROR_RETRY_MS)
                 }
@@ -220,6 +230,7 @@ impl Engine {
                 if again.is_none() || me.live().epoch != c.epoch {
                     q.keys.remove(&key);
                     q.room.remove(&key);
+                    q.why.remove(&key);
                 }
             }
             if let Some(ms) = again.filter(|_| me.live().epoch == c.epoch) {
@@ -392,12 +403,15 @@ impl Engine {
             Stop::Finished => Done::Finished,
             Stop::Held => Done::Again(HOLD_RETRY_MS),
             Stop::Budget(why) => {
+                self.queue.0.lock().why.insert(c.key.clone(), why.clone());
                 self.latest.lock().budget = Some((now, why));
                 Done::Again(HOLD_RETRY_MS)
             }
             Stop::Room(why) => {
                 let name = c.listing.card.map(|k| k.get().window_name(c.listing.start)).unwrap_or_default();
-                self.queue.0.lock().room.insert(c.key.clone(), (now, why, name));
+                let mut q = self.queue.0.lock();
+                q.why.insert(c.key.clone(), why.clone());
+                q.room.insert(c.key.clone(), (now, why, name));
                 Done::Again(BALANCE_RETRY_MS)
             }
         }
@@ -624,15 +638,16 @@ async fn finish(eng: &Arc<Engine>, c: &Candidate, id: Rid, handed: Instant) {
         }
     }
     if let Some(p) = &placed {
-        let ms = eng.now() - c.read_ms;
-        if c.fresh {
-            eng.metrics.record(Stage::SeenToPlaced, eng.clock.real(Duration::from_millis(ms.max(0) as u64)));
+        // 更深的档故意晚几秒才挂，不算进这个数
+        let chain = c.fresh && p.level == 0;
+        if chain {
+            eng.metrics.record(Stage::SeenToPlaced, c.read_at.elapsed());
         }
         eng.latest.lock().placed = Some(Seen {
             at: now,
             name: p.name.clone(),
-            ms: if c.fresh { c.read_at.elapsed().as_secs_f64() * 1000.0 } else { handed.elapsed().as_secs_f64() * 1000.0 },
-            note: if c.fresh { "查到到双边挂上".into() } else { "发出到双边挂上".into() },
+            ms: if chain { c.read_at } else { handed }.elapsed().as_secs_f64() * 1000.0,
+            note: if chain { "查到到双边挂上" } else { "发出到双边挂上" }.into(),
         });
         tracing::info!("{p} 两边已挂上");
         if p.fresh {

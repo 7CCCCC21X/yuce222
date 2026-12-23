@@ -20,20 +20,31 @@ pub fn int(env: &Env, name: &str, default: &str, blank: bool) -> Result<i64, Str
     text.parse().map_err(|_| format!("{name} 要填整数（不带小数点和单位），现在是“{}”", brief(text, 24)))
 }
 
+/// 报错时带上现在填的值。
+fn now(text: &str) -> String {
+    if text.is_empty() {
+        "（现在是空的：不用它就把这一行删掉）".into()
+    } else {
+        format!("（现在是“{}”）", brief(text, 24))
+    }
+}
+
 pub fn bounded_int(env: &Env, name: &str, default: i64, low: i64, high: i64) -> Result<i64, String> {
     let default = default.to_string();
-    let value: i64 = get(env, name, &default).parse().map_err(|_| format!("{name} 必须是整数"))?;
+    let text = get(env, name, &default);
+    let value: i64 = text.parse().map_err(|_| format!("{name} 必须是整数{}", now(text)))?;
     if !(low..=high).contains(&value) {
-        return Err(format!("{name} 必须在 {low}～{high} 之间"));
+        return Err(format!("{name} 必须在 {low}～{high} 之间{}", now(text)));
     }
     Ok(value)
 }
 
 /// 金额，`low`～`high` 是整数美元。
 pub fn bounded_usd(env: &Env, name: &str, default: &str, low: i64, high: i64) -> Result<Usd, String> {
-    let value = parse_decimal_wei(get(env, name, default)).ok_or_else(|| format!("{name} 必须是数字"))?;
+    let text = get(env, name, default);
+    let value = parse_decimal_wei(text).ok_or_else(|| format!("{name} 必须是数字{}", now(text)))?;
     if value < low as i128 * WEI || value > high as i128 * WEI {
-        return Err(format!("{name} 必须在 {low}～{high} 之间"));
+        return Err(format!("{name} 必须在 {low}～{high} 之间{}", now(text)));
     }
     Ok(Usd(value))
 }
