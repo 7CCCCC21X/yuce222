@@ -7,10 +7,12 @@ use std::io::Read;
 use preopen::config::{Env, PreopenSettings};
 use preopen::engine::State;
 use preopen::market::calendar::Calendar;
+use preopen::market::CardId;
 use preopen::network::api::OrderRow;
 use preopen::order::book::{Book, Rid};
 use preopen::order::pair::{LegState, Outcome, Pair, Phase, Side};
 use preopen::order::refusal::{balance_refused, counts_against, refusal_words};
+use preopen::review;
 use preopen::strategy::{differs, relevel, Differ};
 use preopen::util::time::beijing_day;
 use serde_json::{json, Value};
@@ -183,6 +185,29 @@ fn replay(b: &mut Book, e: &[Value], now: i64) -> (bool, bool) {
     }
 }
 
+fn review_alike(b: &Book, want: &Value, n: usize) {
+    let rows: Vec<_> = b.iter().map(|x| x.1.clone()).collect();
+    let r = review::build(&rows, &Default::default(), &Default::default());
+    let t = &r.total;
+    let close = |a: f64, v: &Value, eps: f64| (a - v.as_f64().unwrap()).abs() <= eps;
+    let show = || format!("第 {n} 局复盘：{t:?}\n原项目 {want}");
+    assert!(close(t.ev, &want["ev"], 6e-5), "{}", show());
+    match (t.z, want["z"].as_f64()) {
+        (Some(a), Some(z)) => assert!((a - z).abs() < 6e-3, "{}", show()),
+        (a, z) => assert_eq!(a.is_none(), z.is_none(), "{}", show()),
+    }
+    let (one, both) = (&want["one"], &want["both"]);
+    assert_eq!(json!([t.one, t.one_won, t.both]), json!([one["windows"], one["won"], both["windows"]]), "{}", show());
+    assert!(close(t.one_pnl, &one["pnl"], 6e-5) && close(t.both_pnl, &both["pnl"], 6e-5), "{}", show());
+    for (c, w) in r.cuts.iter().zip(list(&want["cuts"])) {
+        let same = json!([c.seconds, c.kept, c.late]) == json!([w[0], w[1], w[4]]);
+        assert!(same && close(c.pnl, &w[2], 6e-5) && close(c.avoided, &w[3], 6e-5) && close(c.late_pnl, &w[5], 6e-5), "第 {n} 局早撤 {c:?} {w}");
+    }
+    for (d, v) in ["2026-11-06", "2026-11-07"].iter().zip(list(&want["rebate"])) {
+        assert!(close(review::rebate_of(&rows, d), v, 2e-6), "返佣 {d} {v}");
+    }
+}
+
 #[test]
 fn every_step_of_the_books_is_alike() {
     let f = fixture();
@@ -232,7 +257,19 @@ fn every_step_of_the_books_is_alike() {
             let mut stuck: Vec<String> = b.iter().filter(|(_, p)| p.stuck(now)).map(|(_, p)| p.slug.to_string()).collect();
             stuck.sort();
             assert_eq!(json!(stuck), w[4], "卡住的 {at}");
+            // 每一场现在该挂哪几档
+            let card = CardId::of_key("BTC-5M").unwrap();
+            let mut windows: Vec<&str> = list(&scene["rows"]).iter().map(|r| text(&r["window"])).collect();
+            windows.dedup();
+            for (slug, want) in windows.into_iter().zip(list(&w[5])) {
+                let start = card.get().start_of(slug).unwrap();
+                let ahead = start - now >= s.timing(card, None).entry_cutoff() * 1000;
+                let (levels, waiting) = if ahead { b.wanted_levels(slug, card, start, &s, now, |_| false) } else { Default::default() };
+                let got: Vec<Value> = levels.iter().map(|(k, l, c, n)| json!([k, l, format!("0.{:02}", c.0), n])).collect();
+                assert_eq!(json!([got, waiting]), *want, "该挂的档 {at}");
+            }
         }
+        review_alike(&b, &scene["review"], n);
     }
     assert!(steps > 10_000, "{steps}");
 }

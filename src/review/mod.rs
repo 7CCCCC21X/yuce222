@@ -88,11 +88,24 @@ struct Toss {
     ev: f64,
     pnl: f64,
     result: Option<Outcome>,
-    pending: bool,
-    settled: bool,
-    hour: u32,
-    /// 开场前多少分钟第一次看到成交，取最早的。
-    lead: Option<f64>,
+}
+
+/// 结算结果。很早以前的记录没有存结果：只成交一边的可以从盈亏反推。
+fn result_of(p: &Pair) -> Option<Outcome> {
+    if p.result.is_some() || !p.accounted {
+        return p.result;
+    }
+    let mut filled = p.legs().filter(|(_, l)| !l.filled.is_zero());
+    let (Some((side, l)), None) = (filled.next(), filled.next()) else { return None };
+    let payout = p.pnl.to_f64_lossy() / l.filled.to_f64_lossy() + p.price.0 as f64 / 100.0;
+    let (own, other) = if side == Side::Up { (Outcome::Up, Outcome::Down) } else { (Outcome::Down, Outcome::Up) };
+    [(0.5, Outcome::Split), (1.0, own), (0.0, other)].into_iter().find(|(x, _)| (payout - x).abs() < 0.01).map(|x| x.1)
+}
+
+/// 开场前多少分钟第一次看到成交。
+fn lead_of(p: &Pair) -> Option<f64> {
+    let first = p.legs().filter(|(_, l)| !l.filled.is_zero() && l.fill_ms > 0).map(|(_, l)| l.fill_ms).min()?;
+    Some((p.start_ms - first) as f64 / MINUTE_MS as f64)
 }
 
 impl Toss {
@@ -109,7 +122,7 @@ impl Toss {
         }
     }
     fn one_sided(&self) -> bool {
-        self.settled && !self.pending && self.excess() > 0.0 && matches!(self.result, Some(Outcome::Up | Outcome::Down))
+        self.excess() > 0.0 && matches!(self.result, Some(Outcome::Up | Outcome::Down))
     }
     fn won(&self) -> bool {
         self.one_sided() && (self.result == Some(Outcome::Up)) == (self.up > self.down)
@@ -148,7 +161,11 @@ pub struct Line {
 #[derive(Default)]
 struct Tally {
     records: usize,
+    /// 场次 → 有没有成交。
     windows: HashMap<Arc<str>, bool>,
+    shares: f64,
+    volume: f64,
+    /// 已结算的成交，一场算抛一次硬币。
     tosses: HashMap<Arc<str>, Toss>,
     pnls: Vec<f64>,
     pending: usize,
@@ -157,15 +174,27 @@ struct Tally {
 }
 
 impl Tally {
-    fn add(&mut self, p: &Pair, hour: u32, rebate: f64) {
+    fn add(&mut self, p: &Pair, rebate: f64) {
         self.records += 1;
         let filled = p.filled_any();
         *self.windows.entry(p.window.clone()).or_default() |= filled;
         if !filled {
             return;
         }
+        let price = p.price.0 as f64 / 100.0;
+        let whole: f64 = p.legs().map(|(_, l)| l.filled.to_f64_lossy()).sum();
+        self.shares += whole;
+        self.volume += whole * price;
+        if !p.accounted {
+            self.pending += 1; // 预期、返佣、对冲都等结算了再算
+            return;
+        }
         self.rebate += rebate;
-        let t = self.tosses.entry(p.window.clone()).or_default();
+        self.toss(p.window.clone(), p);
+    }
+
+    fn toss(&mut self, key: Arc<str>, p: &Pair) {
+        let t = self.tosses.entry(key).or_default();
         let price = p.price.0 as f64 / 100.0;
         for (side, l) in p.legs() {
             let n = l.filled.to_f64_lossy();
@@ -173,26 +202,15 @@ impl Tally {
             *shares += n;
             *cost += n * price;
             t.ev += (0.5 - price) * n;
-            if l.fill_ms > 0 {
-                let lead = (p.start_ms - l.fill_ms) as f64 / MINUTE_MS as f64;
-                t.lead = Some(t.lead.map_or(lead, |x: f64| x.max(lead)));
-            }
         }
-        t.hour = hour;
-        if p.accounted {
-            let pnl = p.pnl.to_f64_lossy();
-            t.pnl += pnl;
-            t.settled = true;
-            t.result = t.result.or(p.result);
-            self.pnls.push(pnl);
-        } else {
-            t.pending = true;
-            self.pending += 1;
-        }
+        let pnl = p.pnl.to_f64_lossy();
+        t.pnl += pnl;
+        t.result = t.result.or(result_of(p));
+        self.pnls.push(pnl);
     }
 
     fn line(&self, name: &str, key: &str) -> Line {
-        let done: Vec<&Toss> = self.tosses.values().filter(|t| t.settled).collect();
+        let done: Vec<&Toss> = self.tosses.values().collect();
         let one: Vec<&&Toss> = done.iter().filter(|t| t.one_sided()).collect();
         let both: Vec<&&Toss> = done.iter().filter(|t| t.up > 0.0 && t.down > 0.0).collect();
         let (ev, pnl): (f64, f64) = (done.iter().map(|t| t.ev).sum(), done.iter().map(|t| t.pnl).sum());
@@ -202,9 +220,9 @@ impl Tally {
             key: key.into(),
             records: self.records + self.archived,
             windows: self.windows.len(),
-            filled_windows: self.tosses.len(),
-            shares: self.tosses.values().map(|t| t.up + t.down).sum(),
-            volume: self.tosses.values().map(|t| t.cost_up + t.cost_down).sum(),
+            filled_windows: self.windows.values().filter(|f| **f).count(),
+            shares: self.shares,
+            volume: self.volume,
             settled: self.pnls.len(),
             pending: self.pending,
             wins: self.pnls.iter().filter(|x| **x > 1e-9).count(),
@@ -288,7 +306,7 @@ pub fn build(rows: &[Arc<Pair>], archived: &Archived, f: &Filter) -> Review {
             hours.entry(at.hour).or_default(),
             &mut week[on_weekend(p.start_ms) as usize],
         ] {
-            t.add(p, at.hour, r);
+            t.add(p, r);
         }
         kept.push(p);
     }
@@ -306,24 +324,18 @@ pub fn build(rows: &[Arc<Pair>], archived: &Archived, f: &Filter) -> Review {
         }
     }
     let name = |key: &str| CardId::of_key(key).map_or(key.to_string(), |c| c.get().tally_name());
-    let mut lead_tallies: Vec<(usize, Vec<&Toss>)> = vec![];
-    for (i, (bound, _)) in LEADS.iter().enumerate() {
+    // 多早成交的：一条记录一个样本
+    let mut leads = vec![];
+    for (i, (bound, title)) in LEADS.iter().enumerate() {
         let low = if i == 0 { f64::NEG_INFINITY } else { LEADS[i - 1].0 };
-        let group: Vec<&Toss> = total.tosses.values().filter(|t| t.settled && t.lead.is_some_and(|l| low <= l && l < *bound)).collect();
-        if !group.is_empty() {
-            lead_tallies.push((i, group));
+        let mut t = Tally::default();
+        for p in kept.iter().filter(|p| p.accounted && result_of(p).is_some() && lead_of(p).is_some_and(|l| low <= l && l < *bound)) {
+            t.toss(p.slug.clone(), p);
+        }
+        if !t.pnls.is_empty() {
+            leads.push(t.line(title, ""));
         }
     }
-    let leads: Vec<Line> = lead_tallies
-        .into_iter()
-        .map(|(i, group)| {
-            let t = Tally {
-                tosses: group.iter().enumerate().map(|(n, t)| (n.to_string().into(), (*t).clone())).collect(),
-                ..Default::default()
-            };
-            Line { settled: group.len(), windows: group.len(), ..t.line(LEADS[i].1, "") }
-        })
-        .collect();
     let whole = total.line("全部", "");
     let hour_lines: Vec<Line> = hours.iter().map(|(h, t)| t.line(&format!("{h:02} 时"), &h.to_string())).collect();
     let mut card_lines: Vec<Line> = cards.iter().map(|(k, t)| t.line(&name(k), k)).collect();
@@ -349,13 +361,14 @@ pub fn build(rows: &[Arc<Pair>], archived: &Archived, f: &Filter) -> Review {
 
 /// 如果早一点撤单：看到得早于那个时刻的成交照样有，晚的避开。只算记下了成交时刻的已结算记录。
 fn cuts(rows: &[&Arc<Pair>]) -> Vec<Cut> {
-    let settled: Vec<&&Arc<Pair>> = rows.iter().filter(|p| p.accounted && p.result.is_some() && p.filled_any()).collect();
+    let settled: Vec<(&&Arc<Pair>, Outcome)> = rows.iter().filter(|p| p.accounted && lead_of(p).is_some()).filter_map(|p| Some((p, result_of(p)?))).collect();
     CUTS.iter()
         .map(|s| {
             let mut c = Cut { seconds: *s, ..Default::default() };
-            for p in &settled {
-                let own = (p.start_ms - p.cancel_ms) / 1000;
-                let Some(result) = p.result else { continue };
+            for (p, result) in &settled {
+                // 自己的撤单：计划的和实际发出的取早的
+                let gone = if p.cancel_sent_ms > 0 { p.cancel_ms.min(p.cancel_sent_ms) } else { p.cancel_ms };
+                let own = (p.start_ms - gone) as f64 / 1000.0;
                 let (mut any, mut late) = (false, false);
                 for (side, l) in p.legs().filter(|(_, l)| !l.filled.is_zero()) {
                     let each = (result.pays(side) - p.price.0 as i64) as f64 / 100.0;
@@ -363,11 +376,11 @@ fn cuts(rows: &[&Arc<Pair>]) -> Vec<Cut> {
                     let seen = if l.fills_seen.is_empty() { vec![(l.fill_ms, l.filled)] } else { l.fills_seen.clone() };
                     let by = |ms: i64| seen.iter().filter(|(at, _)| *at <= ms).map(|x| x.1.to_f64_lossy()).fold(0.0, f64::max).min(whole);
                     // 自己撤单之后才读到的那部分，不知道是什么时候成交的
-                    let blind = whole - by(p.cancel_ms);
-                    let kept = if *s <= own { whole } else { by(p.start_ms - s * 1000) };
+                    let blind = whole - by(gone);
+                    let kept = if *s as f64 <= own { whole } else { by(p.start_ms - s * 1000) };
                     any |= kept > 1e-6;
                     c.pnl += kept * each;
-                    if *s > own {
+                    if *s as f64 > own {
                         c.avoided += (whole - blind - kept) * each;
                         c.late_pnl += blind * each;
                         late |= blind > 1e-6;

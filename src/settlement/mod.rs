@@ -17,11 +17,11 @@ use crate::market::listing::{resolution, settled};
 use crate::network::api::{ApiError, Via};
 use crate::network::pacer::{Class, Group};
 use crate::order::book::Rid;
-use crate::order::pair::{FillNews, LegState, Outcome, Phase, SettleWait, Side};
+use crate::order::pair::{FillNews, LegState, Outcome, SettleWait, Side};
 use crate::util::jsonx::str_of;
 use crate::util::num::Usd;
 use crate::util::text::brief;
-use crate::util::time::{beijing_day, DAY_MS};
+use crate::util::time::DAY_MS;
 
 /// 每个市场多久看一次结算没有。
 const SETTLE_LOOK_MS: i64 = 60_000;

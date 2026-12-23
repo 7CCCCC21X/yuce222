@@ -95,7 +95,26 @@ class Scene:
         strikes = {k: v for k, v in c.ledger.strikes().items() if v}
         return [round(c.risk(), 6), [round(c.ledger.day_pnl(d), 6) for d in DAYS], strikes,
                 {s: c.market_bids(c.ledger.rows[s]) for s in sorted(c.ledger.rows) if "#" not in s and "@" not in s},
-                sorted(x["slug"] for x in c.stuck_pairs(self.clock.ms))]
+                sorted(x["slug"] for x in c.stuck_pairs(self.clock.ms)), self.wanted(strikes)]
+
+    def wanted(self, strikes):
+        """每一场现在该挂的档。"""
+        out, c = [], self.ctl
+        c.queued = set()
+        for mk in self.markets:
+            slug, st = mk["categorySlug"], {"pending": 0}
+            start = int(slug.rsplit("-", 1)[1]) * 1000
+            got = c.wanted_levels(slug, start, strikes, st, "BTC-5M") if start - self.clock.ms >= c.settings.timing("BTC-5M").entry_cutoff * 1000 else []
+            out.append([[[k, lv, str(pr), int(sh)] for k, lv, pr, sh in got], st["pending"]])
+        return out
+
+    def review(self):
+        """复盘的几个数：预期、偏离、对冲和单边、早一点撤单会怎样、返佣。"""
+        qs = [p.quote_of(x) for x in self.ctl.ledger.rows.values()]
+        ev, cut = p.ev_line(qs), p.cancel_study(qs)
+        return {"ev": ev["ev"], "z": ev["z"], "both": ev["both"], "one": ev["one"], "pnl": cut["pnl"], "n": cut["n"],
+                "cuts": [[x["s"], x["n"], x["pnl"], x["avoided"], x["late_n"], x["late_pnl"]] for x in cut["cuts"]],
+                "rebate": [round(self.ctl.ledger.day_rebate(d), 6) for d in DAYS]}
 
     # --- 一步 -----------------------------------------------------------------------------------------------------------
 
@@ -314,7 +333,7 @@ class Scene:
                 whole = self.whole()
                 out.append([event, slug, self.digest(slug) if slug else None, None if whole == before else whole])  # None = 和上一步一样
                 before = whole
-            return {"env": self.env, "now": T.NOW, "rows": first, "steps": out}
+            return {"env": self.env, "now": T.NOW, "rows": first, "steps": out, "review": self.review()}
         finally:
             p.read_order = old
             self.ctl.ledger.close()
