@@ -29,7 +29,7 @@ impl Http {
         body: Bytes,
         wait: Duration,
     ) -> Result<Answer, NetError> {
-        let (endpoint, path) = Endpoint::parse(url).map_err(|text| NetError { fault: Fault::NotSent, text })?;
+        let (endpoint, path) = Endpoint::parse(url).map_err(|text| NetError { fault: Fault::NotSent, text, wire: None })?;
         let path = match path.as_str() {
             "" => "/".to_string(),
             p if p.starts_with('?') => format!("/{p}"),

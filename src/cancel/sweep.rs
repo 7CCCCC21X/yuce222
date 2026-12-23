@@ -12,7 +12,7 @@ use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::Serialize;
 
-use super::{answered, Sweeps, ANSWER};
+use super::{answered, Late, Sweeps, ANSWER};
 use crate::engine::Engine;
 use crate::metrics::Stage;
 use crate::network::api::{ApiError, ErrKind, Predict, Removed, REMOVE_MAX};
@@ -194,6 +194,9 @@ pub async fn sweep(eng: &Arc<Engine>, v2: bool, batches: Vec<Batch>, how: How) -
     }
     let mut out = run.out;
     out.left.extend(run.front.into_iter().chain(run.pending).flat_map(|b| b.ids));
+    if how.planned > 0 && !out.left.is_empty() {
+        eng.sweeps.note_wire(eng, out.left.iter(), how.planned, None);
+    }
     out.took = started.elapsed();
     out
 }
@@ -267,6 +270,7 @@ impl Run<'_> {
             }
         }
         answered(self.eng, &gone, &none, self.how.planned, &trip);
+        self.eng.sweeps.note_wire(self.eng, missing.iter(), self.how.planned, Some(trip.wire));
         self.out.removed.extend(gone);
         self.out.noop.extend(none);
         self.family_done(batch.family, missing.is_empty());
@@ -281,6 +285,7 @@ impl Run<'_> {
     }
 
     fn failed(&mut self, batch: Batch, e: ApiError) {
+        self.eng.sweeps.note_wire(self.eng, batch.ids.iter(), self.how.planned, e.wire);
         self.note(e.text.clone());
         match e.kind {
             ErrKind::Limited | ErrKind::Cooling => {
@@ -341,11 +346,35 @@ pub fn batches(v2: bool, ids: Vec<String>, size: usize, build: bool) -> Vec<Batc
 }
 
 impl Sweeps {
-    /// 计划时刻到请求写进套接字。
-    pub(super) fn note_drift(eng: &Engine, planned: i64, trip: &Trip) {
-        if planned > 0 {
-            eng.metrics.record_us(Stage::CancelDrift, eng.clock.late_us(planned, trip.wire));
-            eng.metrics.record_us(Stage::CancelDone, eng.clock.late_us(planned, trip.done));
+    /// 一批到点撤单写出去了（`wire`），或者根本没写出去（None）。每批只在第一次写出时记一次调度误差：
+    /// 被限流、断线拖晚的也按原来的计划时刻算。
+    pub(super) fn note_wire<'a>(&self, eng: &Engine, ids: impl Iterator<Item = &'a String>, planned: i64, wire: Option<Instant>) {
+        let mut late = self.late.lock();
+        let mut first = i64::MAX;
+        for id in ids {
+            let known = late.get(id).copied();
+            let Some(at) = known.map(|l| l.planned).or((planned > 0).then_some(planned)) else { continue };
+            let written = known.is_some_and(|l| l.written);
+            if !written {
+                first = first.min(at);
+            }
+            late.insert(id.clone(), Late { planned: at, written: written || wire.is_some() });
+        }
+        if let Some(w) = wire.filter(|_| first < i64::MAX) {
+            eng.metrics.record_us(Stage::CancelDrift, eng.clock.late_us(first, w));
+        }
+        if late.len() > 20_000 {
+            let old = eng.now() - 3_600_000;
+            late.retain(|_, l| l.planned > old);
+        }
+    }
+
+    /// 一批确认离开盘口。
+    pub(super) fn note_done<'a>(&self, eng: &Engine, ids: impl Iterator<Item = &'a String>, planned: i64, done: Instant) {
+        let mut late = self.late.lock();
+        let first = ids.filter_map(|id| late.remove(id)).map(|l| l.planned).min().or((planned > 0).then_some(planned));
+        if let Some(at) = first {
+            eng.metrics.record_us(Stage::CancelDone, eng.clock.late_us(at, done));
         }
     }
 }

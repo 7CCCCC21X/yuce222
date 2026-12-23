@@ -311,3 +311,34 @@ fn both_sides_filled_is_a_sure_small_win() {
     let p: Arc<Pair> = done(&r).unwrap();
     assert_eq!((p.pnl, p.result), (Usd::cents(20), Some(Outcome::Down)));
 }
+
+#[test]
+fn pausing_asks_once_for_each_order() {
+    // 撤单循环和暂停命令同时看到同一批单：每张只撤一次，不白费额度
+    let r = rig(5.0, &[("PREOPEN_MARKETS", "btc5,eth5,bnb5"), ("PREOPEN_LEVELS", "48x10,47x10,46x10")]);
+    r.wait("一百张以上都挂上", 30, || r.sim.open().len() >= 110 && r.eng().queue.status().running == 0);
+    r.sim.forget_seen();
+    let had = r.sim.open().len();
+    let said = r.block(r.app().control.pause("测试"));
+    r.pass(3_000);
+    let asked: usize = r.sim.seen("remove").iter().map(|s| s.ids).sum();
+    assert!(r.sim.open().is_empty() && asked <= had + 8, "挂着 {had} 张，请求里一共 {asked} 张；{said}");
+    assert!(!said.contains("已不在盘口"), "{said}");
+}
+
+#[test]
+fn a_cancel_held_up_by_the_limit_is_sent_again_soon_and_counted() {
+    let start = NOON + 10 * MIN;
+    let r = Rig::new(Opts { at: NOON - 2_000, speed: 60.0, lag_ms: 3_000, ahead_min: 10, env: env(&[("PREOPEN_AHEAD_MINUTES", "10")]) });
+    let s = slug(start);
+    r.wait("挂上", 10, || r.pair(&s).is_some_and(|p| p.placed_ms > 0));
+    r.until(start - 21_000);
+    r.sim.fault("remove", Fault::Status(429, "too_many_requests"), 2);
+    r.wait("撤掉", 20, || r.sim.open_on(&s).is_empty());
+    assert!(r.clock.now_ms() < start - 12_000, "被限流两次也在到期前撤掉，剩 {} 毫秒", start - r.clock.now_ms());
+    use preopen::metrics::Stage;
+    let m = r.eng().metrics.clone();
+    r.wait("晚撤成的也算进统计", 5, || m.count(Stage::CancelDone) >= 1);
+    // 60 倍速：现实的 1 毫秒是模拟的 60 毫秒；两次各等一秒 = 现实 33 毫秒以上
+    assert!(m.count(Stage::CancelDrift) >= 1 && m.summary(Stage::CancelDone).max > 30.0, "{:?}", m.summary(Stage::CancelDone));
+}

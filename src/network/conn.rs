@@ -58,6 +58,8 @@ pub enum Fault {
 pub struct NetError {
     pub fault: Fault,
     pub text: String,
+    /// 请求写进套接字的时刻；没有写出过是 None。
+    pub wire: Option<Instant>,
 }
 
 impl fmt::Display for NetError {
@@ -67,7 +69,7 @@ impl fmt::Display for NetError {
 }
 
 fn not_sent(text: impl Into<String>) -> NetError {
-    NetError { fault: Fault::NotSent, text: text.into() }
+    NetError { fault: Fault::NotSent, text: text.into(), wire: None }
 }
 
 /// 一次请求各阶段的时刻。
@@ -621,9 +623,10 @@ impl Lane {
                     self.wake.notify_one();
                     tried.push(Arc::as_ptr(&conn) as usize);
                 }
-                Ok(Err(e)) => {
+                Ok(Err(mut e)) => {
                     self.wake.notify_one();
                     *self.last_error.lock() = e.text.clone();
+                    e.wire = conn.meter.first_write(queued).filter(|_| e.fault != Fault::NotSent).map(from_nanos);
                     return Err(e);
                 }
                 Err(_) => {
@@ -636,7 +639,7 @@ impl Lane {
                     // 哪怕还没看到写出，也可能留在发送缓冲里随后发出：一律当作结果未知
                     let text = format!("{} 秒内没有应答", wait.as_secs_f64().ceil() as u64);
                     *self.last_error.lock() = text.clone();
-                    return Err(NetError { fault: Fault::Timeout, text });
+                    return Err(NetError { fault: Fault::Timeout, text, wire: conn.meter.first_write(queued).map(from_nanos) });
                 }
             }
         }
@@ -658,7 +661,7 @@ fn refused_stream(e: &hyper::Error) -> bool {
 async fn exchange(conn: &Conn, request: hyper::Request<Body>) -> Result<(u16, hyper::HeaderMap, Instant, Bytes), NetError> {
     let judge = |mut e: hyper::client::conn::TrySendError<hyper::Request<Body>>| {
         let unsent = e.take_message().is_some() || refused_stream(e.error());
-        NetError { fault: if unsent { Fault::NotSent } else { Fault::Broken }, text: format!("连接断开：{}", e.error()) }
+        NetError { fault: if unsent { Fault::NotSent } else { Fault::Broken }, text: format!("连接断开：{}", e.error()), wire: None }
     };
     let response = match &conn.sender {
         Sender::H2(s) => {
@@ -683,7 +686,7 @@ async fn collect(response: hyper::Response<hyper::body::Incoming>) -> Result<(u1
     let bytes = Limited::new(body, MAX_BODY)
         .collect()
         .await
-        .map_err(|e| NetError { fault: Fault::Broken, text: format!("应答没有收完：{e}") })?
+        .map_err(|e| NetError { fault: Fault::Broken, text: format!("应答没有收完：{e}"), wire: None })?
         .to_bytes();
     Ok((parts.status.as_u16(), parts.headers, head, bytes))
 }

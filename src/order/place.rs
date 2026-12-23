@@ -685,7 +685,7 @@ mod tests {
     }
 
     fn err(kind: ErrKind, status: u16, text: &str) -> Result<(Placed, Trip), ApiError> {
-        Err(ApiError { kind, status, code: String::new(), text: text.into() })
+        Err(ApiError { status, ..ApiError::new(kind, text) })
     }
 
     #[test]

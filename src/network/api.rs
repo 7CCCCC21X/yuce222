@@ -69,11 +69,13 @@ pub struct ApiError {
     /// Predict 的错误代码，如 `create_order_post_only_would_cross`。
     pub code: String,
     pub text: String,
+    /// 请求写进套接字的时刻；没有发出去是 None。
+    pub wire: Option<Instant>,
 }
 
 impl ApiError {
     pub fn new(kind: ErrKind, text: impl Into<String>) -> ApiError {
-        ApiError { kind, status: 0, code: String::new(), text: text.into() }
+        ApiError { kind, status: 0, code: String::new(), text: text.into(), wire: None }
     }
     /// 请求确定没有被处理。
     pub fn unprocessed(&self) -> bool {
@@ -305,7 +307,7 @@ fn http_error(status: u16, body: &[u8]) -> ApiError {
     if !why.is_empty() {
         text += &format!("：{why}");
     }
-    ApiError { kind, status, code, text: clean(&text) }
+    ApiError { kind, status, code, text: clean(&text), wire: None }
 }
 
 fn jwt_expiry_ms(token: &str) -> i64 {
@@ -494,7 +496,7 @@ impl Predict {
         let answer = self.lane(a.via).send(a.method, &a.path, &headers, a.body.clone(), self.clock.real(a.wait)).await;
         let mut answer = answer.map_err(|e| {
             let kind = if e.fault == Fault::NotSent { ErrKind::NotSent } else { ErrKind::Unknown };
-            ApiError::new(kind, clean(&e.text))
+            ApiError { wire: e.wire, ..ApiError::new(kind, clean(&e.text)) }
         })?;
         budget.note_answer(group, answer.status, &answer.headers);
         if let Some(date) = answer.headers.get("date").and_then(|v| v.to_str().ok()).and_then(parse_http_date) {
@@ -510,7 +512,7 @@ impl Predict {
             answer.body = out.into();
         }
         if !(200..300).contains(&answer.status) {
-            return Err(http_error(answer.status, &answer.body));
+            return Err(ApiError { wire: Some(answer.trip.wire), ..http_error(answer.status, &answer.body) });
         }
         Ok(answer)
     }
@@ -712,9 +714,8 @@ impl Predict {
             let (code, why) = error_words(&a.body);
             let why = if why.is_empty() { "Predict 没有说明原因".into() } else { why };
             let head = if code.is_empty() || why.contains(&code) { String::new() } else { format!("{code}：") };
-            return Err(ApiError {
-                kind: ErrKind::Refused, status: a.status, code, text: clean(&format!("下单被拒绝：{head}{why}"))
-            });
+            let text = clean(&format!("下单被拒绝：{head}{why}"));
+            return Err(ApiError { kind: ErrKind::Refused, status: a.status, code, text, wire: Some(a.trip.wire) });
         }
         let data = v.get("data").unwrap_or(&Value::Null);
         let pick = |names: &[&str]| names.iter().find_map(|k| data.get(*k).and_then(scalar)).unwrap_or_default();
@@ -766,7 +767,8 @@ impl Predict {
         if !v.is_object() || v.get("success").and_then(Value::as_bool) == Some(false) {
             let (code, why) = error_words(&a.body);
             let why = [why, code.clone()].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| "Predict 没有说明原因".into());
-            return Err(ApiError { kind: ErrKind::Refused, status: a.status, code, text: clean(&format!("撤单被拒绝：{why}")) });
+            let text = clean(&format!("撤单被拒绝：{why}"));
+            return Err(ApiError { kind: ErrKind::Refused, status: a.status, code, text, wire: Some(a.trip.wire) });
         }
         let data = v.get("data").filter(|d| d.is_object()).unwrap_or(&v);
         let list = |k: &str| data.get(k).and_then(Value::as_array).map_or(vec![], |a| a.iter().filter_map(scalar).collect());

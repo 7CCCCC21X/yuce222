@@ -57,8 +57,10 @@ fn filled(n: usize, at: i64, more: &[(&'static str, &str)]) -> Rig {
     let mut e = env(&[("PREOPEN_MARKETS", "btc5,eth5,bnb5"), ("PREOPEN_LEVELS", &ladder), ("LIVE_ORDERS_PAGE", "150"), ("CORE_THREADS", "2")]);
     e.push(("PREOPEN_AHEAD_MINUTES", ahead_text));
     e.extend(env(more));
-    let r = Rig::new(Opts { at, speed: 1.0, lag_ms: 0, ahead_min: ahead, env: e });
+    let mut r = Rig::prepare(Opts { at, speed: 1.0, lag_ms: 0, ahead_min: ahead, env: e });
+    *r.sim.limits.lock() = LOOSE;
     r.sim.latency_us.store(2_000, Ordering::Relaxed);
+    r.start();
     let began = Instant::now();
     let want = n * 97 / 100;
     r.wait("挂满", 180, || r.sim.open().len() >= want);
@@ -171,14 +173,25 @@ fn listing() {
 
 /// 官方限额：每分钟 500 / 250 次，下单撤单合计每秒 40 次。
 const OFFICIAL: (u32, u32, u32) = (500, 250, 40);
+/// 等于不限：只为了很快挂满，或者单看程序自己的速度。
+const LOOSE: (u32, u32, u32) = (10_000_000, 10_000_000, 1_000_000);
+
+/// 挂满以后换成官方限额和程序的默认节拍，等一个新的分钟窗口开始。
+fn official(r: &Rig) {
+    *r.sim.limits.lock() = OFFICIAL;
+    let usual = preopen::network::pacer::Limits { trading: 0, general: 0, auto: true, base: 220, others: 0 };
+    r.eng().api.keys().iter().for_each(|k| k.budget.set_limits(usual));
+    r.until((r.clock.now_ms() / MIN + 1) * MIN + 1_000);
+    r.sim.st.lock().limited = 0;
+    r.sim.forget_seen();
+}
 
 /// 平时的样子：一场一场到点，中间几秒什么都不发。
 fn sparse(n: usize) {
     let r = filled(n, utc(12, 0, 30), &[]);
     let e = r.eng();
     r.wait("快照", 30, || e.hold().is_none());
-    *r.sim.limits.lock() = OFFICIAL;
-    std::thread::sleep(Duration::from_secs(3));
+    official(&r);
     // 一场 = 三张卡、每张卡全部档
     let mut windows: std::collections::BTreeMap<i64, Vec<u64>> = Default::default();
     for (id, p) in e.lock().book.active() {
@@ -197,16 +210,19 @@ fn sparse(n: usize) {
     }
     e.bells.cancel.notify_one();
     r.until(from + 20 * 2_500 + 500);
-    println!("\n每 2.5 秒到点一场（{orders} 张），共 20 场，按官方限额：");
+    let seen = r.sim.seen("remove");
+    let asked: Vec<String> = seen.iter().map(|x| format!("{:.1}s×{}{}", (x.at_us / 1000 - from) as f64 / 1000.0, x.ids, if x.status == 200 { String::new() } else { format!("({})", x.status) })).collect();
+    println!("\n交易所收到的撤单请求：{}；被限流 {} 次", asked.join(" "), r.sim.st.lock().limited);
+    println!("每 2.5 秒到点一场（{orders} 张），共 20 场，按官方限额：");
     table(&r, &[Stage::CancelTimer, Stage::CancelDrift, Stage::CancelAnswer, Stage::CancelDone]);
 }
 
 /// 一次全部撤掉。
-fn pause(n: usize, official: bool) {
-    let r = filled(n, utc(12, 0, 30), if official { &[("PREDICT_RATE_PER_MIN", "0")] } else { &[] });
-    if official {
-        *r.sim.limits.lock() = OFFICIAL;
-        std::thread::sleep(Duration::from_secs(4)); // 让程序从应答头里读到限额
+fn pause(n: usize, by_the_book: bool) {
+    let r = filled(n, utc(12, 0, 30), &[]);
+    if by_the_book {
+        official(&r);
+        std::thread::sleep(Duration::from_secs(5));
     }
     let had = r.sim.open().len();
     let began = Instant::now();
@@ -215,7 +231,7 @@ fn pause(n: usize, official: bool) {
     r.wait("全部撤掉", 90, || r.sim.open().is_empty());
     println!(
         "{}：{had} 张，命令 {:.2} 秒返回，全部撤完 {:.2} 秒，{} 个撤单请求，被限流 {} 次。{said}",
-        if official { "按官方限额" } else { "不限额" },
+        if by_the_book { "按官方限额" } else { "不限额" },
         asked.as_secs_f64(),
         began.elapsed().as_secs_f64(),
         r.sim.seen("remove").len(),

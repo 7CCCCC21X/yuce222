@@ -6,7 +6,7 @@
 
 pub mod sweep;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,6 +37,8 @@ pub const ANSWER: Duration = Duration::from_secs(4);
 const FAR_ANSWER: Duration = Duration::from_secs(12);
 /// 提前这么久把批次准备好。
 const PREPARE_MS: i64 = 2_000;
+/// 停止挂单时，离撤单时间还有这么久的可以分批慢慢撤。
+const CALM_MS: i64 = 60_000;
 /// 没有别的事时，多久看一遍。
 const LOOK_MS: i64 = 500;
 /// 一批整批被拒这么多次之后，改成一张一张撤。
@@ -55,6 +57,15 @@ pub struct Sweeps {
     /// 逐张核对同时最多几条。
     gate: Semaphore,
     urgent_gate: Semaphore,
+    /// 到点没有一次撤成的单：撤成时补记统计，不能只统计顺利的。
+    late: Mutex<HashMap<String, Late>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Late {
+    planned: i64,
+    /// 请求已经写出去过（调度误差记过了）。
+    written: bool,
 }
 
 impl Default for Sweeps {
@@ -67,6 +78,7 @@ impl Default for Sweeps {
             last: Mutex::default(),
             gate: Semaphore::new(8),
             urgent_gate: Semaphore::new(32),
+            late: Mutex::default(),
         }
     }
 }
@@ -125,7 +137,8 @@ fn fill(p: &mut Progress, o: &Outcome) {
 
 /// 一批撤单的应答写进账本：撤掉的记下离开盘口的时刻，说没有可撤的马上去读它的记录。
 fn answered(eng: &Arc<Engine>, removed: &[String], noop: &[String], planned: i64, trip: &Trip) {
-    Sweeps::note_drift(eng, planned, trip);
+    eng.sweeps.note_wire(eng, removed.iter().chain(noop), planned, Some(trip.wire));
+    eng.sweeps.note_done(eng, removed.iter().chain(noop), planned, trip.done);
     let now = eng.now();
     let today = beijing_day(now);
     let mut look: Vec<Rid> = vec![];
@@ -252,6 +265,9 @@ async fn send_group(eng: &Arc<Engine>, g: &Group2, how: How) -> Outcome {
 /// 一组撤完之后：没撤成的排下一次，说不清的逐张核对。
 fn after(eng: &Arc<Engine>, rows: &[Rid], out: &Outcome, count: bool) {
     let now = eng.now();
+    // 被限流的：额度一恢复就再发，不多等
+    let cool = eng.api.pick_key(Group::Cancel).budget.cooling(Group::Cancel);
+    let again = cool.filter(|_| out.halt == Halt::Limited).map_or(SPRINT_MS, |c| ((c.0 * 1000.0) as i64 + 10).clamp(20, SPRINT_MS));
     let today = beijing_day(now);
     let unsent: HashSet<&str> = out.left.iter().map(String::as_str).collect();
     let many = out.removed.len() + out.noop.len() + out.missed() + out.unanswered.len() > BULK_MIN;
@@ -273,7 +289,7 @@ fn after(eng: &Arc<Engine>, rows: &[Rid], out: &Outcome, count: bool) {
                     p.bookkeep(now, &today, count);
                     if held && (many || out.halt == Halt::Limited) {
                         // 没发出去的由下一轮分批接着撤
-                        p.retry_ms = p.retry_ms.min(now + SPRINT_MS);
+                        p.retry_ms = p.retry_ms.min(now + again);
                     }
                 }
             });
@@ -463,36 +479,59 @@ pub async fn read_leg(eng: &Arc<Engine>, id: Rid, side: Side, via: Via, class: C
 impl Engine {
     /// 撤下一批记录，等到都有应答。`free`：不是场次自己的问题，不计失败次数。
     pub async fn withdraw(self: &Arc<Self>, rows: Vec<Rid>, reason: &str, free: bool, deadline: Option<Duration>) -> Outcome {
-        let (me, reason) = (self.clone(), reason.to_string());
+        self.withdraw_from(|_| rows, reason, free, deadline).await
+    }
+
+    /// 同上；`pick` 在同一次加锁里先改状态（比如记下暂停）再选出要撤的，撤单循环就不会把同一批又撤一遍。
+    /// 调用时马上生效并开始撤，返回的 future 只是等结果：不等也照撤。
+    pub fn withdraw_from(
+        self: &Arc<Self>,
+        pick: impl FnOnce(&mut State) -> Vec<Rid>,
+        reason: &str,
+        free: bool,
+        deadline: Option<Duration>,
+    ) -> impl std::future::Future<Output = Outcome> + Send + 'static {
+        let me = self.clone();
+        let mut g = Group2::default();
+        // 另一路正在撤、还没有应答的：不重复发，等它的结果
+        let mut riding: Vec<(Rid, Vec<String>)> = vec![];
+        {
+            let mut guard = self.lock();
+            let st = &mut *guard;
+            let now = self.now();
+            for id in pick(st) {
+                if st.placing.contains(&id) {
+                    continue; // 应答还没到：由下单那一路撤
+                }
+                if st.asking.get(&id).is_some_and(|t| now - t < FAR_ANSWER.as_millis() as i64) {
+                    riding.extend(st.book.get(id).map(|p| (id, p.removable_ids().map(str::to_string).collect())));
+                    st.book.edit(id, |p| p.free |= free);
+                    continue;
+                }
+                let got = close(st, id, reason, free, now);
+                g.add(id, got);
+            }
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.spawn(&self.urgent, "撤单", async move {
-            let now = me.now();
-            let mut g = Group2::default();
-            {
-                let mut st = me.lock();
-                for id in rows {
-                    if st.placing.contains(&id) {
-                        continue; // 应答还没到：由下单那一路撤
-                    }
-                    let got = close(&mut st, id, &reason, free, now);
-                    g.add(id, got);
-                }
-            }
             for id in &g.nameless {
                 check_row(&me, *id, false, true);
             }
-            let sprint = me.lock().book.next_cancel().is_some_and(|t| t <= now);
+            let sprint = me.lock().book.next_cancel().is_some_and(|t| t <= me.now());
             let patient = g.len() > BULK_MIN;
             let how = How {
                 deadline: deadline.map(|d| Instant::now() + d),
                 answer: if sprint { ANSWER } else { FAR_ANSWER },
                 ..if patient { How::patient() } else { How::on_time(0) }
             };
-            let out = track(&me, g.len(), send_group(&me, &g, how)).await;
+            let mut out = track(&me, g.len(), send_group(&me, &g, how)).await;
             after(&me, &g.rows, &out, true);
+            if !riding.is_empty() {
+                out = out.merge(ride(&me, riding, how.deadline).await);
+            }
             let _ = tx.send(out);
         });
-        rx.await.unwrap_or_default()
+        async move { rx.await.unwrap_or_default() }
     }
 
     /// 没有编号、可能还挂着的单数。
@@ -505,6 +544,35 @@ impl Engine {
             .map(|(_, p)| p.legs().filter(|(_, l)| l.nameless()).count())
             .sum()
     }
+}
+
+/// 等另一路正在撤的那几条出结果。
+async fn ride(eng: &Arc<Engine>, rows: Vec<(Rid, Vec<String>)>, deadline: Option<Instant>) -> Outcome {
+    let until = deadline.unwrap_or_else(|| Instant::now() + FAR_ANSWER);
+    while Instant::now() < until && !eng.stopping() {
+        let waiting = {
+            let st = eng.lock();
+            rows.iter().any(|(id, _)| st.asking.contains_key(id))
+        };
+        if !waiting {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut out = Outcome::default();
+    let st = eng.lock();
+    for (id, ids) in rows {
+        for order in ids {
+            // 记录没了就是已经结清
+            let state = st.book.get(id).and_then(|p| p.legs().find(|(_, l)| l.id == order).map(|(_, l)| l.state));
+            match state {
+                Some(LegState::Removed) | None => out.removed.push(order),
+                Some(s) if s.terminal() => out.noop.push(order),
+                Some(_) => out.unanswered.push(order),
+            }
+        }
+    }
+    out
 }
 
 async fn track(eng: &Arc<Engine>, total: usize, f: impl std::future::Future<Output = Outcome>) -> Outcome {
@@ -595,12 +663,27 @@ fn turn(eng: &Arc<Engine>, seen: i64) {
     let mut planned = 0;
     let (mut due, mut portion, mut sprint, mut bulk, mut single) =
         (Group2::default(), Group2::default(), Group2::default(), Group2::default(), vec![]);
+    // 分批收尾同时只跑一个；这一轮要用时才占
+    let mut lane = None;
     {
         let mut guard = eng.lock();
         let st = &mut *guard;
         let withdraw = eng.judge(st, &live, |j| j.withdrawing());
         let mut rows = if withdraw.is_some() { st.book.active().map(|(id, _)| id).collect() } else { st.book.cancel_due(now) };
         rows.retain(|id| !st.placing.contains(id));
+        if withdraw.is_some() && rows.len() * 2 > BULK_MIN {
+            // 停止挂单时单子很多：快到点的马上撤，其余分批撤（等冷却、超时重试）
+            let (near, calm): (Vec<Rid>, Vec<Rid>) =
+                rows.into_iter().partition(|id| st.book.get(*id).is_none_or(|p| p.cancel_ms - now < CALM_MS));
+            rows = near;
+            if !calm.is_empty() && *lane.get_or_insert_with(|| !eng.sweeps.bulk.swap(true, Ordering::AcqRel)) {
+                for id in calm {
+                    st.bulk.insert(id);
+                    let got = close(st, id, ON_TIME, true, now);
+                    bulk.add(id, got);
+                }
+            }
+        }
         if withdraw.is_none() {
             planned = rows.iter().filter_map(|id| st.book.get(*id)).map(|p| p.cancel_ms).filter(|t| *t > seen).min().unwrap_or(0);
         }
@@ -658,7 +741,7 @@ fn turn(eng: &Arc<Engine>, seen: i64) {
             }
         }
         if heavy.iter().map(|h| h.2.len()).sum::<usize>() > BULK_MIN {
-            if eng.sweeps.bulk.swap(true, Ordering::AcqRel) {
+            if !*lane.get_or_insert_with(|| !eng.sweeps.bulk.swap(true, Ordering::AcqRel)) {
                 for (id, ..) in heavy {
                     st.book.touch(id, |p| p.retry_ms = p.try_by(now + SPRINT_MS, now));
                 }
@@ -679,7 +762,14 @@ fn turn(eng: &Arc<Engine>, seen: i64) {
     launch(eng, due, How::on_time(planned));
     launch(eng, portion, How { answer: FAR_ANSWER, ..How::on_time(0) });
     launch(eng, sprint, How::on_time(0));
-    if !bulk.rows.is_empty() {
+    if bulk.rows.is_empty() {
+        if lane == Some(true) {
+            eng.sweeps.bulk.store(false, Ordering::Release);
+        }
+    } else {
+        for id in &bulk.nameless {
+            check_row(eng, *id, false, true);
+        }
         let me = eng.clone();
         eng.spawn(&eng.urgent, "分批收尾", async move {
             let out = track(&me, bulk.len(), send_group(&me, &bulk, How::patient())).await;
@@ -766,16 +856,16 @@ pub async fn run(eng: Arc<Engine>) {
     }
 }
 
-/// 接下来一分半里要发的撤单请求数：给它们留出额度。
+/// 给撤单留出额度：接下来一分半里到点的，和随时可能要的“全部撤掉”，取大的。
 fn reserve(eng: &Engine, now: i64) {
-    let (orders, soon) = {
+    let (orders, all, soon) = {
         let st = eng.lock();
         let due = st.book.cancel_due(now + 90_000);
         let orders: usize = due.iter().filter_map(|id| st.book.get(*id)).map(|p| p.removable_ids().count()).sum();
-        (orders, st.book.next_cancel().is_some_and(|t| t <= now + 5_000))
+        (orders, st.book.active_count() * 2, st.book.next_cancel().is_some_and(|t| t <= now + 5_000))
     };
     // 每批可能要催两三次，再加逐张核对的余量
-    let requests = (orders.div_ceil(REMOVE_MAX) * 3 + 10).min(150) as u32;
+    let requests = (orders.div_ceil(REMOVE_MAX) * 3 + 10).max(all.div_ceil(REMOVE_MAX) + 5).min(150) as u32;
     for k in eng.api.keys() {
         k.budget.set_cancel_reserve(requests, soon);
     }

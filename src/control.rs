@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::cancel::sweep::Outcome;
 use crate::config::{keys, Config, Env, LiveMode};
-use crate::engine::Engine;
+use crate::engine::{Engine, State};
 use crate::network::pacer::Limits;
 use crate::order::book::Rid;
 use crate::order::pair::Phase;
@@ -194,16 +194,18 @@ impl Control {
     async fn pause_with(&self, who: &str, emergency: bool) -> String {
         let eng = &self.eng;
         let pause = Pause { why: format!("{who}操作"), at: eng.now(), emergency };
-        let rows: Vec<Rid> = {
-            let mut st = eng.lock();
+        // 记下暂停和选出要撤的在同一次加锁里：撤单循环不会同时再撤一遍
+        let set = |st: &mut State| {
             st.gate.paused = Some(pause.clone());
+            eng.store.set("paused", Some(&pause.to_json()));
             // 没关闭的都算：挂着的、撤单中的
             st.book.working().filter(|(_, p)| p.phase != Phase::Closed).map(|x| x.0).collect()
         };
-        eng.store.set("paused", Some(&pause.to_json()));
+        let reason = if emergency { "紧急停止" } else { "人工暂停" };
+        let sent = eng.withdraw_from(set, reason, true, Some(Duration::from_secs(25)));
         eng.queue.clear();
         self.note(who, if emergency { "紧急停止" } else { "暂停预挂" });
-        let out = eng.withdraw(rows, if emergency { "紧急停止" } else { "人工暂停" }, true, Some(Duration::from_secs(25))).await;
+        let out = sent.await;
         let told = eng.store.flush().await.unwrap_or_else(|_| Err("写入线程已停止".into()));
         let mut text = self.removal_words(&out);
         if let Err(e) = told {

@@ -247,7 +247,7 @@ const PAGES = {
           card("每天明细", table(["日期", ...cols.slice(1)], body(r.days.slice(0, 60)))), card("周末和工作日", table(["", ...cols.slice(1)], body(r.week))),
           h("div", { className: "grid two" },
             card("多早成交的", table(["第一次看到成交", ">场", ">盈亏", ">只成交一边", ">赢"], r.leads.map(x => h("tr", {}, td(x.name), tdr(x.settled), tdr(money(x.pnl)), tdr(x.one), tdr(x.one_won))))),
-            card("如果早一点撤单", h("p", { className: "small dim" }, "只算记下了成交时刻的已结算场次；时刻是机器人第一次看到的，比真实成交晚几秒。"), table(["撤单时间", ">还会成交", ">盈亏", ">避开的盈亏"], r.cuts.map(x => h("tr", {}, td(`开场前 ${x.seconds < 120 ? x.seconds + " 秒" : x.seconds / 60 + " 分钟"}`), tdr(x.kept), tdr(money(x.pnl)), tdr(signed(x.avoided)))))))),
+            card("如果早一点撤单", h("p", { className: "small dim" }, "只算记下了成交时刻的已结算场次；时刻是机器人第一次看到的，比真实成交晚几秒。"), r.cuts.some(x => x.late) && h("p", { className: "small dim" }, `另有 ${Math.max(...r.cuts.map(x => x.late))} 档的成交是撤单之后才读到的，不知道时刻，既不算留下也不算避开。`), table(["撤单时间", ">还会成交", ">盈亏", ">避开的盈亏"], r.cuts.map(x => h("tr", {}, td(`开场前 ${x.seconds < 120 ? x.seconds + " 秒" : x.seconds / 60 + " 分钟"}`), tdr(x.kept), tdr(money(x.pnl)), tdr(signed(x.avoided)))))))),
       ];
     },
   },

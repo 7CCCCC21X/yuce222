@@ -223,12 +223,15 @@ impl Tally {
 }
 
 /// 某个撤单时间下还会成交多少、避开多少。
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Cut {
     pub seconds: i64,
     pub kept: usize,
     pub pnl: f64,
     pub avoided: f64,
+    /// 自己撤单之后才读到的成交，不知道时刻：既不算留下也不算避开。
+    pub late: usize,
+    pub late_pnl: f64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -349,22 +352,28 @@ fn cuts(rows: &[&Arc<Pair>]) -> Vec<Cut> {
     let settled: Vec<&&Arc<Pair>> = rows.iter().filter(|p| p.accounted && p.result.is_some() && p.filled_any()).collect();
     CUTS.iter()
         .map(|s| {
-            let mut c = Cut { seconds: *s, kept: 0, pnl: 0.0, avoided: 0.0 };
+            let mut c = Cut { seconds: *s, ..Default::default() };
             for p in &settled {
                 let own = (p.start_ms - p.cancel_ms) / 1000;
                 let Some(result) = p.result else { continue };
-                let mut any = false;
+                let (mut any, mut late) = (false, false);
                 for (side, l) in p.legs().filter(|(_, l)| !l.filled.is_zero()) {
                     let each = (result.pays(side) - p.price.0 as i64) as f64 / 100.0;
                     let whole = l.filled.to_f64_lossy();
-                    let by = p.start_ms - s * 1000;
                     let seen = if l.fills_seen.is_empty() { vec![(l.fill_ms, l.filled)] } else { l.fills_seen.clone() };
-                    let had = seen.iter().filter(|(at, _)| *at <= by).map(|x| x.1.to_f64_lossy()).fold(0.0, f64::max);
-                    let kept = if *s <= own { whole } else { had.min(whole) };
+                    let by = |ms: i64| seen.iter().filter(|(at, _)| *at <= ms).map(|x| x.1.to_f64_lossy()).fold(0.0, f64::max).min(whole);
+                    // 自己撤单之后才读到的那部分，不知道是什么时候成交的
+                    let blind = whole - by(p.cancel_ms);
+                    let kept = if *s <= own { whole } else { by(p.start_ms - s * 1000) };
                     any |= kept > 1e-6;
                     c.pnl += kept * each;
-                    c.avoided += (whole - kept) * each;
+                    if *s > own {
+                        c.avoided += (whole - blind - kept) * each;
+                        c.late_pnl += blind * each;
+                        late |= blind > 1e-6;
+                    }
                 }
+                c.late += late as usize;
                 c.kept += any as usize;
             }
             c
@@ -513,6 +522,7 @@ pub fn usd(n: Usd) -> f64 {
 mod tests {
     use super::*;
     use crate::order::pair::tests::sample;
+    use crate::util::num::Shares;
 
     const T: i64 = 1_798_048_800_000;
 
@@ -552,8 +562,16 @@ mod tests {
         let at = |s: i64| r.cuts.iter().find(|c| c.seconds == s).unwrap().clone();
         assert_eq!((at(60).kept, at(90).kept, at(120).kept), (3, 3, 0));
         assert!((at(120).avoided - r.total.pnl).abs() < 1e-9);
+        // 撤单之后才读到的 4 份不知道时刻：单列，不算避开
+        let mut p = (*done("btc-updown-5m-9", T, 10, 0, Outcome::Down)).clone();
+        let l = p.up.as_mut().unwrap();
+        l.fills_seen = vec![(T - 200_000, Shares::whole(6)), (T - 5_000, Shares::whole(10))];
+        let c = build(&[Arc::new(p)], &Archived::new(), &Filter::default()).cuts;
+        let at = |s: i64| c.iter().find(|c| c.seconds == s).unwrap();
+        assert_eq!((at(20).late, at(180).late, at(300).kept), (0, 1, 0));
+        assert!((at(180).pnl + 2.94).abs() < 1e-9 && (at(300).avoided + 2.94).abs() < 1e-9 && (at(300).late_pnl + 1.96).abs() < 1e-9);
         // 只看某一天、某张卡
-        let f = Filter { first: "2026-12-24".into(), ..Default::default() };
+        let f = Filter { first: "2026-12-25".into(), ..Default::default() };
         assert_eq!(build(&rows, &Archived::new(), &f).total.records, 0);
     }
 
