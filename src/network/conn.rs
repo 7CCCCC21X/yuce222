@@ -514,14 +514,14 @@ impl Lane {
     }
 
     /// 轮流取一条现成连接。
-    fn pick(&self, skip: &[*const Conn]) -> Option<Arc<Conn>> {
+    fn pick(&self, skip: &[usize]) -> Option<Arc<Conn>> {
         let conns = self.conns.read();
         let n = conns.len();
         let start = self.turn.fetch_add(1, Ordering::Relaxed);
         let mut busy = None;
         for i in 0..n {
             let c = &conns[(start + i) % n];
-            if skip.contains(&Arc::as_ptr(c)) || !c.usable() {
+            if skip.contains(&(Arc::as_ptr(c) as usize)) || !c.usable() {
                 continue;
             }
             match &c.sender {
@@ -571,7 +571,8 @@ impl Lane {
         let called = Instant::now();
         let deadline = called + wait;
         let h1 = self.endpoint.scheme == Scheme::Http;
-        let mut tried: Vec<*const Conn> = vec![];
+        // 试过的连接，按地址记
+        let mut tried: Vec<usize> = vec![];
         let mut cold = false;
         let build = |h2: bool| {
             let mut b = hyper::Request::builder().method(method);
@@ -618,7 +619,7 @@ impl Lane {
                 Ok(Err(e)) if e.fault == Fault::NotSent && tried.len() < 3 => {
                     // 确定没发出去：换一条连接再发
                     self.wake.notify_one();
-                    tried.push(Arc::as_ptr(&conn));
+                    tried.push(Arc::as_ptr(&conn) as usize);
                 }
                 Ok(Err(e)) => {
                     self.wake.notify_one();

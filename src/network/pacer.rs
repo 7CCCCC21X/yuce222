@@ -266,9 +266,11 @@ pub struct Budget {
     orders_until: AtomicI64,
     /// 给撤单留的次数。
     reserve: AtomicU32,
+    /// 几秒内有撤单要发：每秒上限里给它留出位置。
+    cancel_soon: std::sync::atomic::AtomicBool,
     /// 正在等的第一档新单：别的请求先让一让。
     fresh_waiting: AtomicU32,
-    lines: [tokio::sync::Mutex<()>; 6],
+    lines: [tokio::sync::Mutex<()>; 12],
     refusals: AtomicU64,
 }
 
@@ -294,6 +296,7 @@ impl Budget {
             read_until: AtomicI64::new(i64::MIN),
             orders_until: AtomicI64::new(i64::MIN),
             reserve: AtomicU32::new(10),
+            cancel_soon: false.into(),
             fresh_waiting: AtomicU32::new(0),
             lines: Default::default(),
             refusals: AtomicU64::new(0),
@@ -314,8 +317,10 @@ impl Budget {
     }
 
     /// 接下来一两分钟里预计有多少个撤单请求：窗口剩余里给它们留足。
-    pub fn set_cancel_reserve(&self, requests: u32) {
+    /// `soon`：几秒内就有撤单要发。
+    pub fn set_cancel_reserve(&self, requests: u32, soon: bool) {
         self.reserve.store(requests, Ordering::Relaxed);
+        self.cancel_soon.store(soon, Ordering::Relaxed);
     }
 
     fn which(&self, group: Group) -> Which {
@@ -353,15 +358,8 @@ impl Budget {
         }
         let entered = self.clock.now_us();
         let w = self.which(group);
-        // 同一种需要的排一条队，先来先走
-        let line = &self.lines[match (w, class) {
-            (_, Class::Urgent) => 0,
-            (_, Class::Fresh) => 1,
-            (Which::Trade, _) if class == Class::Low => 3,
-            (Which::Trade, _) => 2,
-            (Which::Orders, _) => 4,
-            (Which::Read, _) => 5,
-        }];
+        // 同一个额度、同样急的排一条队，先来先走；不急的不挡急的
+        let line = &self.lines[w as usize * 4 + class as usize];
         let fresh = class == Class::Fresh && w == Which::Trade;
         if fresh {
             self.fresh_waiting.fetch_add(1, Ordering::Relaxed);
@@ -409,8 +407,9 @@ impl Budget {
             b.go(now, post);
             return None;
         }
-        // 每秒上限：下单最多用七成，剩下的始终留给撤单
-        if post && b.posts(now) >= if group == Group::Cancel { per_second * 19 / 20 } else { per_second * 7 / 10 } {
+        // 每秒上限：快到撤单时间时，下单最多用七成
+        let share = if group == Group::Place && self.cancel_soon.load(Ordering::Relaxed) { 14 } else { 19 };
+        if post && b.posts(now) >= per_second * share / 20 {
             return Some(15_000);
         }
         if w == Which::Trade {
@@ -574,6 +573,15 @@ impl Budget {
     /// 每分钟节拍：（下单撤单, 读取）。
     pub fn paces(&self) -> (f64, f64) {
         (self.trade.lock().per_min, self.read.lock().per_min)
+    }
+
+    /// 读订单每分钟的节拍：单独报了限额的按单独的，否则和下单撤单共用。
+    pub fn orders_pace(&self) -> f64 {
+        if self.orders_apart.load(Ordering::Relaxed) {
+            self.orders.lock().per_min
+        } else {
+            self.trade.lock().per_min
+        }
     }
 
     /// 撤后核对、重读能同时开几路：节拍越快越多。
@@ -841,7 +849,7 @@ mod tests {
         );
         assert!(hit(Group::OrderRead));
         assert!(hit(Group::Place));
-        b.set_cancel_reserve(20);
+        b.set_cancel_reserve(20, false);
         let start = clock.now_us();
         let mut tasks = vec![];
         for _ in 0..58 {

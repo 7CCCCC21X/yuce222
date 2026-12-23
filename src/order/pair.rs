@@ -10,8 +10,11 @@ use serde_json::{json, Map, Value};
 
 use crate::market::cards::CardId;
 use crate::market::listing::Resolution;
+use crate::network::api::OrderRow;
+use crate::order::refusal::deferred_refusal;
 use crate::util::jsonx::{bool_of, i64_of, push_str, scalar, str_of, truthy};
 use crate::util::num::{parse_decimal_wei, Cents, Shares, Usd, CENT_WEI};
+use crate::util::text::brief;
 
 pub const MINUTE_MS: i64 = 60_000;
 /// 开场后这么久 Predict 还查不到的单，视为从未下成（签名早已过期）。
@@ -291,6 +294,10 @@ pub struct FillNews {
     pub reopened: bool,
     /// 已结算的盈亏因此变动多少。
     pub change: Usd,
+    /// 说撤掉了、其实还挂着。
+    pub still_open: bool,
+    /// 没去撤它，它自己没成交就结束了：另一边不能单独留着。
+    pub ended_empty: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -597,6 +604,59 @@ impl Pair {
         Ok(news)
     }
 
+    /// 按刚读到的订单记录更新一张单：成交、是否了结。`row` 为 None = Predict 没有这张单。
+    /// 过了补挂窗口（开场后 15 分钟）仍查不到的，有编号的按已知成交了结，没编号的视为从未下成。
+    pub fn absorb(&mut self, side: Side, row: Option<&OrderRow>, now: i64, today: &str) -> Result<FillNews, &'static str> {
+        let gave_up = self.gave_up(now);
+        let Some(row) = row else {
+            if let Some(leg) = self.leg_mut(side).filter(|_| gave_up) {
+                (leg.state, leg.note) = if leg.id.is_empty() {
+                    (LegState::NotFound, "按哈希查不到，签名已过期：视为从未下单".into())
+                } else {
+                    (LegState::Final, "撤单后按编号查不到记录，按已知成交记账".into())
+                };
+            }
+            return Ok(FillNews::default());
+        };
+        if let Some(leg) = self.leg_mut(side).filter(|l| l.id.is_empty() && !row.id.is_empty()) {
+            leg.id = row.id.clone();
+        }
+        let mut news = self.learn_fill(side, row.amount, row.filled_amount(), now, today)?;
+        if row.is_final() {
+            let resting = self.phase == Phase::Active;
+            self.ended(side, now);
+            let (v2, mut refused) = (self.v2, false);
+            if let Some(leg) = self.leg_mut(side).filter(|l| resting && l.filled.is_zero()) {
+                // 还挂着就自己结束了、一份都没成交
+                news.ended_empty = true;
+                if deferred_refusal(&row.status, &row.reason, v2) {
+                    refused = true;
+                    leg.refused = true;
+                    let why = if row.reason.is_empty() { row.status.clone() } else { format!("{}：{}", row.status, row.reason) };
+                    leg.refused_why = brief(&why, 120);
+                }
+            }
+            if refused {
+                self.refused_ms = now;
+            }
+        } else if gave_up {
+            if let Some(leg) = self.leg_mut(side) {
+                (leg.state, leg.note) = (LegState::Final, "开始后 15 分钟记录仍不是终态，签名早已过期：按已知成交记账".into());
+            }
+        } else if row.status == "OPEN" {
+            let back = self.leg_mut(side).filter(|l| l.state == LegState::Removed && l.gone_ms > 0 && now >= l.gone_ms + LATE_FILL_MS);
+            if let Some(leg) = back {
+                // Predict 说撤掉了，一分钟后记录却还挂着：重新撤
+                (leg.state, leg.gone_ms) = (LegState::Open, 0);
+                if self.phase == Phase::Closed {
+                    self.phase = Phase::Closing;
+                }
+                news.still_open = true;
+            }
+        }
+        Ok(news)
+    }
+
     /// 按结果算盈亏：Σ（赔付 − 价格）× 成交份数。
     pub fn pnl_at(&self, result: Outcome) -> Usd {
         self.legs()
@@ -605,6 +665,42 @@ impl Pair {
                 Usd(l.filled.0 as i128 / 100 * each as i128 + (l.filled.0 % 100) as i128 * each as i128 / 100)
             })
             .sum()
+    }
+
+    /// 只等 Predict 结算市场：两边的最终成交都读完了，市场还没结算。
+    pub fn waiting_settle(&self) -> bool {
+        self.settle_wait.is_some() && self.legs().all(|(_, l)| l.state.verified())
+    }
+
+    /// 撤单后很久还没结清。
+    pub fn stuck(&self, now: i64) -> bool {
+        const STUCK_MS: i64 = 15 * MINUTE_MS;
+        const FILL_SETTLE_MS: i64 = 45 * MINUTE_MS;
+        const SETTLE_WAIT_MS: i64 = 6 * 60 * MINUTE_MS;
+        if self.accounted || self.phase == Phase::Active {
+            return false;
+        }
+        let until = if !self.filled_any() {
+            self.cancel_ms + STUCK_MS
+        } else if self.waiting_settle() {
+            self.settle_from() + SETTLE_WAIT_MS
+        } else {
+            self.settle_from() + FILL_SETTLE_MS - 15 * MINUTE_MS
+        };
+        now > until
+    }
+
+    /// 只剩历史意义：结清了、没成交、正常结束、开场过去够久。
+    pub fn archivable(&self, before: i64) -> bool {
+        self.accounted
+            && self.phase == Phase::Closed
+            && self.start_ms > 0
+            && self.settle_from() < before
+            && self.pnl.is_zero()
+            && self.result.is_none()
+            && self.legs().all(|(_, l)| {
+                matches!(l.state, LegState::Final | LegState::NotSent | LegState::Rejected) && l.filled.is_zero() && l.note.is_empty()
+            })
     }
 
     /// 计入某个北京日的盈亏。
@@ -1235,6 +1331,53 @@ pub mod tests {
         p.apply_fill(Side::Up, 100, 100, T).unwrap();
         p.ended(Side::Up, gone);
         assert_eq!(p.up.as_ref().unwrap().state, LegState::Final);
+    }
+
+    #[test]
+    fn records_read_back_settle_each_order() {
+        let e = 10u128.pow(18);
+        let row =
+            |status: &str, filled: u128| OrderRow { id: "9".into(), status: status.into(), amount: 10 * e, filled, ..Default::default() };
+        let gone = T - 20_000;
+        let mut p = sample("x", T);
+        p.phase = Phase::Closed;
+        p.legs_mut().for_each(|(_, l)| Pair::off_book(l, gone));
+        // 说撤掉了、一分钟后还挂着：重新变成挂单
+        assert!(!p.absorb(Side::Up, Some(&row("OPEN", 0)), gone + 59_000, "d").unwrap().still_open);
+        assert!(p.absorb(Side::Up, Some(&row("OPEN", 0)), gone + 60_000, "d").unwrap().still_open);
+        assert_eq!((p.phase, p.up.as_ref().unwrap().state), (Phase::Closing, LegState::Open));
+        // 撤后才显示的成交照样记上
+        let news = p.absorb(Side::Down, Some(&row("CANCELLED", 3 * e)), gone + 60_000, "d").unwrap();
+        assert_eq!((news.more, news.cost, p.down.as_ref().unwrap().state), (Shares::whole(3), Usd::cents(147), LegState::Final));
+        // 查不到：过了 15 分钟才下结论
+        let mut p = sample("x", T);
+        p.up.as_mut().unwrap().id.clear();
+        p.up.as_mut().unwrap().state = LegState::Unknown;
+        for (now, up, down) in
+            [(T + GIVE_UP_MS - 1, LegState::Unknown, LegState::Open), (T + GIVE_UP_MS, LegState::NotFound, LegState::Final)]
+        {
+            p.absorb(Side::Up, None, now, "d").unwrap();
+            p.absorb(Side::Down, None, now, "d").unwrap();
+            assert_eq!((p.up.as_ref().unwrap().state, p.down.as_ref().unwrap().state), (up, down));
+        }
+    }
+
+    #[test]
+    fn a_fill_learned_after_the_books_closed() {
+        let e = 10u128.pow(18);
+        let mut p = sample("x", T);
+        p.legs_mut().for_each(|(_, l)| l.state = LegState::Final);
+        p.bookkeep(T, "2026-12-23", true);
+        assert!(p.accounted);
+        // 按没成交结清后又见成交：重新等结果
+        let news = p.learn_fill(Side::Up, 10 * e, 10 * e, T, "2026-12-23").unwrap();
+        assert!(news.reopened && !p.accounted && p.reserved() == Usd::cents(980));
+        // 结算后又见成交：按原结果重算，变动记到学到的那天
+        (p.accounted, p.accounted_day, p.result) = (true, "2026-12-23".into(), Some(Outcome::Up));
+        p.pnl = p.pnl_at(Outcome::Up);
+        let news = p.learn_fill(Side::Down, 10 * e, 10 * e, T, "2026-12-24").unwrap();
+        assert_eq!((news.change, p.pnl), (Usd::cents(-490), Usd::cents(20)));
+        assert_eq!(p.day_parts(), [("2026-12-23", Usd::cents(510)), ("2026-12-24", Usd::cents(-490))]);
     }
 
     #[test]

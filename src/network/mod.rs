@@ -3,4 +3,5 @@ pub mod api;
 pub mod conn;
 pub mod http_client;
 pub mod pacer;
+pub mod paper;
 pub mod rpc;

@@ -4,6 +4,7 @@
 //! 记录用 `Arc` 保存，交给写入线程时只加引用计数，序列化和落盘都不占锁。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::pair::{level_key, window_of, LegState, Pair, Phase};
@@ -56,11 +57,17 @@ pub struct Book {
     filled: BTreeSet<Rid>,
     reserved: Usd,
     store: Option<Store>,
+    /// 撤单时间表每变一次加一：提前准备好的撤单批次据此判断还作不作数。
+    cancel_rev: Arc<AtomicU64>,
 }
 
 impl Book {
     pub fn new(store: Option<Store>) -> Book {
         Book { store, ..Default::default() }
+    }
+
+    pub fn cancel_rev(&self) -> Arc<AtomicU64> {
+        self.cancel_rev.clone()
     }
 
     pub fn len(&self) -> usize {
@@ -207,6 +214,9 @@ impl Book {
         let id = self.next;
         self.next += 1;
         let m = Book::marks(&p);
+        if m.cancel.is_some() {
+            self.cancel_rev.fetch_add(1, Ordering::Release);
+        }
         self.by_slug.insert(p.slug.clone(), id);
         self.by_window.entry(p.window.clone()).or_default().push(id);
         self.index(id, &p.slug, &p.key, &m);
@@ -222,6 +232,9 @@ impl Book {
         debug_assert_eq!(*old_slug, *row.p.slug, "改键要用 rename");
         let m = Book::marks(&row.p);
         if m != row.m {
+            if m.cancel != row.m.cancel || m.cancel.is_some() && m.ids != row.m.ids {
+                self.cancel_rev.fetch_add(1, Ordering::Release);
+            }
             self.unindex(id, &old_slug, &key, &row.m);
             self.index(id, &old_slug, &key, &m);
             row.m = m;
@@ -247,6 +260,9 @@ impl Book {
     /// 从内存拿掉一条；`disk`：磁盘上的也删掉。
     pub fn remove(&mut self, id: Rid, disk: bool) -> Option<Arc<Pair>> {
         let row = self.rows.remove(&id)?;
+        if row.m.cancel.is_some() {
+            self.cancel_rev.fetch_add(1, Ordering::Release);
+        }
         self.unindex(id, &row.p.slug, &row.p.key, &row.m);
         self.by_slug.remove(&row.p.slug);
         if let Some(list) = self.by_window.get_mut(&row.p.window) {
@@ -295,6 +311,19 @@ impl Book {
             self.save(*id);
         }
         true
+    }
+
+    /// 给同一档的下一次报价让出键：改名成 `键@次数`，名字用过时取下一个编号。
+    pub fn step_aside(&mut self, id: Rid) -> bool {
+        let Some(p) = self.get(id) else { return false };
+        let key = p.record_key().to_string();
+        let mut name = format!("{key}@{}", p.attempt);
+        if self.by_slug.contains_key(name.as_str()) {
+            let n = self.next_attempt(&key);
+            self.touch(id, |p| p.attempt = n);
+            name = format!("{key}@{n}");
+        }
+        self.rename(&[(id, name)])
     }
 
     // --- 查询 -------------------------------------------------------------------------------------------------

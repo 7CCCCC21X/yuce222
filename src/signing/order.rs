@@ -116,6 +116,15 @@ pub struct SignedOrder {
     pub record: String,
 }
 
+/// 算好哈希、还没签名的单。
+#[derive(Clone, Debug)]
+pub struct Hashed {
+    digest: B256,
+    pub hash: String,
+    /// 存进账本的正文（不带签名）。
+    pub record: String,
+}
+
 impl OrderDraft<'_> {
     fn check(&self) -> Result<U256, SignError> {
         let refuse = |s: &str| SignError::Refused(s.into());
@@ -176,11 +185,21 @@ impl OrderDraft<'_> {
     }
 
     pub fn sign(&self, wallet: &Wallet) -> Result<SignedOrder, SignError> {
+        let h = self.hashed(wallet)?;
+        Ok(SignedOrder { request: self.request(wallet, &h)?, hash: h.hash, record: h.record })
+    }
+
+    /// 只算哈希和要存的正文：很快，签名可以和落盘同时进行。
+    pub fn hashed(&self, wallet: &Wallet) -> Result<Hashed, SignError> {
         let digest = self.digest(wallet)?;
-        let signature = wallet.sign_text(&digest)?;
         let hash = format!("0x{}", hex::encode(digest));
         let record = String::from_utf8(self.body(wallet, &hash, None)).expect("JSON 是 UTF-8");
-        Ok(SignedOrder { request: self.body(wallet, &hash, Some(&signature)), hash, record })
+        Ok(Hashed { digest, hash, record })
+    }
+
+    /// 签名并拼出完整请求正文。
+    pub fn request(&self, wallet: &Wallet, h: &Hashed) -> Result<Vec<u8>, SignError> {
+        Ok(self.body(wallet, &h.hash, Some(&wallet.sign_text(&h.digest)?)))
     }
 
     /// 请求正文：限价、只做挂单方、自成交时撤掉吃单方。

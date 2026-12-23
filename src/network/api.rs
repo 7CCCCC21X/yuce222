@@ -18,6 +18,7 @@ use tokio::runtime::Handle;
 
 use super::conn::{Answer, Endpoint, Fault, Lane, LaneStatus, Trip};
 use super::pacer::{Budget, Class, Group, Limits};
+use super::paper::Paper;
 use crate::market::listing::{parse_category, parse_rounds, Listing, Protocol};
 use crate::metrics::{Metrics, Stage};
 use crate::signing::Wallet;
@@ -54,7 +55,12 @@ pub enum ErrKind {
     Unknown,
     /// 模拟运行：写请求在这里拦下。
     DryRun,
+    /// 排到额度之后、写出之前被本机的闸门拦下：没有发。
+    Held,
 }
+
+/// 写出前的最后一问：返回原因就不发。
+pub type LastCheck<'a> = &'a (dyn Fn() -> Option<String> + Send + Sync);
 
 #[derive(Clone, Debug)]
 pub struct ApiError {
@@ -71,7 +77,7 @@ impl ApiError {
     }
     /// 请求确定没有被处理。
     pub fn unprocessed(&self) -> bool {
-        matches!(self.kind, ErrKind::Cooling | ErrKind::NotSent | ErrKind::Limited | ErrKind::DryRun)
+        matches!(self.kind, ErrKind::Cooling | ErrKind::NotSent | ErrKind::Limited | ErrKind::DryRun | ErrKind::Held)
     }
 }
 
@@ -143,6 +149,9 @@ pub struct OrderRow {
     pub stake: u128,
     pub market_id: String,
     pub token: String,
+    pub salt: String,
+    /// 签名到期（秒）；没写时是 0。
+    pub expires: i64,
     pub v2: bool,
 }
 
@@ -189,6 +198,8 @@ impl OrderRow {
             stake,
             market_id: row.get("marketId").and_then(scalar).unwrap_or_default(),
             token: ["tokenId", "positionId"].iter().find_map(|k| field(k)).unwrap_or_default(),
+            salt: field("salt").unwrap_or_default(),
+            expires: field("expiration").and_then(|t| t.parse().ok()).unwrap_or(0),
             v2,
         }
     }
@@ -337,7 +348,8 @@ pub struct Predict {
     wallet: Arc<Wallet>,
     /// 模拟运行：除登录外的写请求一律不发。
     dry: bool,
-    /// 链接里没有密钥时（测试网）也能读。
+    /// 模拟运行时的挂单簿：只在本进程里，永远不成交。
+    pub paper: Paper,
     metrics: Arc<Metrics>,
     page: usize,
 }
@@ -353,6 +365,9 @@ struct Ask<'a> {
     wait: Duration,
     key: &'a Arc<Key>,
     gzip: bool,
+    /// 401 不代表登录失效（按哈希撤一张 Predict 不认识的单也回 401）。
+    keep_login: bool,
+    gate: Option<LastCheck<'a>>,
 }
 
 impl Predict {
@@ -394,6 +409,7 @@ impl Predict {
             clock,
             wallet,
             dry,
+            paper: Paper::default(),
             metrics,
             page: page as usize,
         })
@@ -435,6 +451,9 @@ impl Predict {
 
     /// 额外的 Key 里挑一把现在不在冷却的；都不行时用主 Key。
     pub fn pick_key(&self, group: Group) -> &Arc<Key> {
+        if self.keys.len() == 1 {
+            return &self.keys[0];
+        }
         let now = self.clock.now_us();
         self.keys
             .iter()
@@ -454,7 +473,13 @@ impl Predict {
             return Err(ApiError::new(ErrKind::DryRun, "模拟运行：没有发送真实请求"));
         }
         let budget = &a.key.budget;
-        budget.take(group, a.class).await.map_err(|c| ApiError::new(ErrKind::Cooling, c.to_string()))?;
+        let waited = budget.take(group, a.class).await.map_err(|c| ApiError::new(ErrKind::Cooling, c.to_string()))?;
+        if group == Group::Place {
+            self.metrics.record(Stage::PlaceQueue, waited);
+        }
+        if let Some(why) = a.gate.and_then(|g| g()) {
+            return Err(ApiError::new(ErrKind::Held, why));
+        }
         let mut headers: Vec<(&'static str, String)> = vec![("accept", "application/json".into()), ("user-agent", AGENT.into())];
         if a.gzip {
             headers.push(("accept-encoding", "gzip".into()));
@@ -496,7 +521,7 @@ impl Predict {
         }
         let jwt = self.token(a.key).await?;
         match self.once(&a, Some(&jwt.token)).await {
-            Err(e) if e.status == 401 => {
+            Err(e) if e.status == 401 && !a.keep_login => {
                 // 只作废被拒的那一个凭证；别的请求刚换的新凭证留着
                 let current = a.key.jwt.load_full();
                 if current.is_some_and(|c| Arc::ptr_eq(&c, &jwt)) {
@@ -510,11 +535,35 @@ impl Predict {
     }
 
     fn get<'a>(&self, key: &'a Arc<Key>, path: String, via: Via, class: Class, signed: bool) -> Ask<'a> {
-        Ask { method: "GET", path, body: Bytes::new(), via, class, signed, wait: API_TIMEOUT, key, gzip: false }
+        Ask {
+            method: "GET",
+            path,
+            body: Bytes::new(),
+            via,
+            class,
+            signed,
+            wait: API_TIMEOUT,
+            key,
+            gzip: false,
+            keep_login: false,
+            gate: None,
+        }
     }
 
     fn post<'a>(&self, key: &'a Arc<Key>, path: &str, body: impl Into<Bytes>, via: Via, class: Class, wait: Duration) -> Ask<'a> {
-        Ask { method: "POST", path: path.into(), body: body.into(), via, class, signed: true, wait, key, gzip: false }
+        Ask {
+            method: "POST",
+            path: path.into(),
+            body: body.into(),
+            via,
+            class,
+            signed: true,
+            wait,
+            key,
+            gzip: false,
+            keep_login: false,
+            gate: None,
+        }
     }
 
     // --- 登录 -------------------------------------------------------------------------------------------------
@@ -563,6 +612,9 @@ impl Predict {
 
     /// 后台保鲜：快到期时提前换，热路径上永远有现成的凭证。
     pub async fn keep_signed_in(&self) -> ApiResult<()> {
+        if self.dry {
+            return Ok(());
+        }
         for key in &self.keys {
             if self.fresh(key, JWT_REFRESH_MS).is_none() {
                 let _one = key.login.lock().await;
@@ -575,7 +627,7 @@ impl Predict {
     }
 
     pub fn signed_in(&self) -> bool {
-        self.fresh(&self.keys[0], 0).is_some()
+        self.dry || self.fresh(&self.keys[0], 0).is_some()
     }
 
     pub fn login_error(&self) -> String {
@@ -584,11 +636,10 @@ impl Predict {
 
     // --- 市场 -------------------------------------------------------------------------------------------------
 
-    /// 按链接查一场：Ok(None) = 还没发布。`urgent`：发布时刻的探测。
-    pub async fn category(&self, slug: &str, urgent: bool) -> ApiResult<(Option<Listing>, Trip)> {
+    /// 按链接查一场：Ok(None) = 还没发布。
+    pub async fn category(&self, slug: &str, class: Class) -> ApiResult<(Option<Listing>, Trip)> {
         let key = self.pick_key(Group::Category);
-        let ask =
-            self.get(key, format!("/v1/categories/{}", segment(slug)), Via::Scan, if urgent { Class::Normal } else { Class::Low }, false);
+        let ask = self.get(key, format!("/v1/categories/{}", segment(slug)), Via::Scan, class, false);
         let started = Instant::now();
         match self.once(&ask, None).await {
             Ok(a) => {
@@ -643,8 +694,15 @@ impl Predict {
     // --- 订单 -------------------------------------------------------------------------------------------------
 
     /// 下一张单。返回应答和各阶段时刻；第二个数是等接口额度的时间。
-    pub async fn place(&self, key: &Arc<Key>, v2: bool, body: Bytes, class: Class) -> ApiResult<(Placed, Trip)> {
-        let ask = self.post(key, if v2 { "/v2/orders" } else { "/v1/orders" }, body, Via::Order, class, ORDER_TIMEOUT);
+    pub async fn place(&self, key: &Arc<Key>, v2: bool, body: Bytes, class: Class, gate: LastCheck<'_>) -> ApiResult<(Placed, Trip)> {
+        if self.dry {
+            return match gate() {
+                Some(why) => Err(ApiError::new(ErrKind::Held, why)),
+                None => self.paper.place(&body, v2),
+            };
+        }
+        let mut ask = self.post(key, if v2 { "/v2/orders" } else { "/v1/orders" }, body, Via::Order, class, ORDER_TIMEOUT);
+        ask.gate = Some(gate);
         let a = self.call(ask).await?;
         self.metrics.record(Stage::PlaceAnswer, a.trip.done - a.trip.wire);
         self.metrics.record(Stage::PlaceWire, a.trip.wire - a.trip.called);
@@ -675,18 +733,34 @@ impl Predict {
 
     /// 撤一批（最多 100 张）。`wait`：等应答多久。
     pub async fn remove(&self, key: &Arc<Key>, v2: bool, body: Bytes, class: Class, wait: Duration) -> ApiResult<(Removed, Trip)> {
-        self.remove_at(key, if v2 { "/v2/orders/remove" } else { "/v1/orders/remove" }, body, class, wait).await
+        if self.dry {
+            return Ok(self.paper.remove(&body, false));
+        }
+        self.remove_at(key, if v2 { "/v2/orders/remove" } else { "/v1/orders/remove" }, body, class, wait, false).await
     }
 
     /// 按订单哈希撤：下单应答丢了、还不知道订单号时用。只要有一张 Predict 不认识，整个请求被拒，所以一次只撤一张。
     pub async fn remove_by_hash(&self, key: &Arc<Key>, v2: bool, hash: &str, wait: Duration) -> ApiResult<(Removed, Trip)> {
         let body = if v2 { json!({"hashes": [hash]}) } else { json!({"data": {"hashes": [hash]}}) }.to_string();
-        self.remove_at(key, if v2 { "/v2/orders/remove-by-hash" } else { "/v1/orders/remove-by-hash" }, body.into(), Class::Urgent, wait)
-            .await
+        if self.dry {
+            return Ok(self.paper.remove(body.as_bytes(), true));
+        }
+        let path = if v2 { "/v2/orders/remove-by-hash" } else { "/v1/orders/remove-by-hash" };
+        self.remove_at(key, path, body.into(), Class::Urgent, wait, true).await
     }
 
-    async fn remove_at(&self, key: &Arc<Key>, path: &str, body: Bytes, class: Class, wait: Duration) -> ApiResult<(Removed, Trip)> {
-        let a = self.call(self.post(key, path, body, Via::Cancel, class, wait)).await?;
+    async fn remove_at(
+        &self,
+        key: &Arc<Key>,
+        path: &str,
+        body: Bytes,
+        class: Class,
+        wait: Duration,
+        keep_login: bool,
+    ) -> ApiResult<(Removed, Trip)> {
+        let mut ask = self.post(key, path, body, Via::Cancel, class, wait);
+        ask.keep_login = keep_login;
+        let a = self.call(ask).await?;
         self.metrics.record(Stage::CancelAnswer, a.trip.done - a.trip.wire);
         let v: Value = json_of(&a)?;
         if !v.is_object() || v.get("success").and_then(Value::as_bool) == Some(false) {
@@ -701,6 +775,9 @@ impl Predict {
 
     /// 按哈希读一张单；Predict 说没有这张单时返回 None。
     pub async fn order(&self, v2: bool, hash: &str, via: Via, class: Class) -> ApiResult<Option<OrderRow>> {
+        if self.dry {
+            return Ok(self.paper.order(hash));
+        }
         let path = format!("{}/{}", if v2 { "/v2/orders" } else { "/v1/orders" }, segment(hash));
         let key = if via == Via::Cancel { &self.keys[0] } else { self.pick_key(Group::OrderRead) };
         let mut v: Value = match self.call(self.get(key, path, via, class, true)).await {
@@ -725,12 +802,12 @@ impl Predict {
     }
 
     /// 读一个列表的一页。
-    pub async fn page(&self, path: &str, query: &str, after: &str, size: usize, signed: bool) -> ApiResult<Page> {
+    pub async fn page(&self, path: &str, query: &str, after: &str, size: usize, signed: bool, class: Class) -> ApiResult<Page> {
         let mut full = format!("{path}?{query}{}first={size}", if query.is_empty() { "" } else { "&" });
         if !after.is_empty() {
             full += &format!("&after={}", segment(after));
         }
-        let mut ask = self.get(&self.keys[0], full, Via::Bulk, Class::Normal, signed);
+        let mut ask = self.get(&self.keys[0], full, Via::Bulk, class, signed);
         ask.gzip = true;
         ask.wait = Duration::from_secs(20);
         parse_page(&self.call(ask).await?.body)
@@ -741,7 +818,7 @@ impl Predict {
         let size = if path.starts_with("/v2/") { self.page.min(150) } else { self.page };
         let (mut rows, mut after) = (vec![], String::new());
         for n in 1..=max_pages {
-            let page = self.page(path, query, &after, size, true).await?;
+            let page = self.page(path, query, &after, size, true, Class::Normal).await?;
             let empty = page.rows.is_empty();
             rows.extend(page.rows);
             if page.cursor.is_empty() || empty || page.cursor == after {
@@ -754,6 +831,9 @@ impl Predict {
 
     /// 账户全部挂单（每张单只留一行，翻页时名单移动会让边界上的单出现两次）。
     pub async fn open_orders(&self, v2: bool) -> ApiResult<(Vec<OrderRow>, usize)> {
+        if self.dry {
+            return Ok((self.paper.open(v2), 1));
+        }
         let (rows, pages) = self.all_pages(if v2 { "/v2/orders" } else { "/v1/orders" }, "status=OPEN", 600).await?;
         let mut seen = std::collections::HashMap::with_capacity(rows.len());
         let mut out: Vec<OrderRow> = Vec::with_capacity(rows.len());

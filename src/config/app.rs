@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use zeroize::Zeroize;
 
 use super::preopen::PreopenSettings;
-use super::read::{bounded_int, bounded_usd, get, lower, not_off, Env};
+use super::read::{bounded_int, bounded_usd, get, is_on, lower, not_off, Env};
 use crate::market::cards::{CardId, CARDS};
 use crate::market::Calendar;
 use crate::util::num::Usd;
@@ -140,6 +140,8 @@ pub struct Config {
     pub card_lines: Vec<Option<Usd>>,
     pub auto_redeem: bool,
     pub redeem_min: Usd,
+    /// 领取账户上全部赢了的持仓；关着时只领本程序成交过的市场。
+    pub redeem_all: bool,
     pub redeem_max_gwei_milli: i64,
     pub notify: bool,
     pub orphan_cancel: bool,
@@ -362,6 +364,7 @@ impl Config {
             card_lines: card_lines(env)?,
             auto_redeem: not_off(env, "LIVE_AUTO_REDEEM"),
             redeem_min: bounded_usd(env, "LIVE_REDEEM_MIN_USD", "0", 0, 1000)?,
+            redeem_all: is_on(env, "LIVE_REDEEM_ALL"),
             redeem_max_gwei_milli: gwei,
             notify: not_off(env, "LIVE_NOTIFY"),
             orphan_cancel: not_off(env, "LIVE_ORPHAN_CANCEL"),
