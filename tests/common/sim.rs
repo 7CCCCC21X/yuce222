@@ -330,7 +330,9 @@ impl Sim {
     }
     /// 撤单专用的连接（只发过撤单、按哈希查单的），新的在后。
     pub fn cancel_wires(&self) -> Vec<Arc<Wire>> {
-        let only = |k: &std::collections::BTreeSet<&str>| k.contains("remove") && k.iter().all(|x| matches!(*x, "remove" | "remove-hash" | "order"));
+        let only = |k: &std::collections::BTreeSet<&str>| {
+            k.contains("remove") && k.iter().all(|x| matches!(*x, "remove" | "remove-hash" | "order"))
+        };
         self.wires.lock().iter().filter(|w| only(&w.kinds.lock()) && !w.mute.load(Ordering::Relaxed)).cloned().collect()
     }
     pub fn clear_faults(&self) {
@@ -609,7 +611,9 @@ impl Sim {
                 let from: usize = query(path, "after").and_then(|a| a.parse().ok()).unwrap_or(0);
                 let mut page: Vec<Value> = rows.iter().skip(from).take(100).map(Sim::category_json).collect();
                 if st.bare_series {
-                    page.iter_mut().filter_map(|c| c["markets"][0].as_object_mut()).for_each(|m| m.retain(|k, _| k != "status" && k != "tradingStatus"));
+                    page.iter_mut()
+                        .filter_map(|c| c["markets"][0].as_object_mut())
+                        .for_each(|m| m.retain(|k, _| k != "status" && k != "tradingStatus"));
                 }
                 let more = from + page.len() < rows.len();
                 Reply(

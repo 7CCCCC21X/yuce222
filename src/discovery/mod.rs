@@ -150,7 +150,8 @@ pub struct ScanStatus {
 impl Inner {
     /// 学到的发布延迟：（最短, 中位, 最长）。`cycle` 为 None = 全部周期合在一起看。
     fn lag(&self, cycle: Option<i64>) -> Option<(i64, i64, i64)> {
-        let mut v: Vec<i64> = self.lags.iter().filter(|(k, _)| cycle.is_none_or(|c| **k == c)).flat_map(|(_, l)| l.seen.iter().copied()).collect();
+        let mut v: Vec<i64> =
+            self.lags.iter().filter(|(k, _)| cycle.is_none_or(|c| **k == c)).flat_map(|(_, l)| l.seen.iter().copied()).collect();
         v.sort_unstable();
         Some((*v.first()?, v[v.len() / 2], *v.last()?))
     }
@@ -515,7 +516,8 @@ async fn probe(eng: &Arc<Engine>, job: Job) {
     take(eng, card, start, l.clone(), read_ms, read_at, missed_us / 1000);
     if missed_us > 0 {
         let note = if l.published_ms > 0 { "公开到查到" } else { "上次查还没有到查到" };
-        eng.latest.lock().found = Some(Seen { at: now, name: card.get().window_name(start), ms: delay_us as f64 / 1000.0, note: note.into() });
+        eng.latest.lock().found =
+            Some(Seen { at: now, name: card.get().window_name(start), ms: delay_us as f64 / 1000.0, note: note.into() });
     }
     tracing::info!("新场次发布：{}", card.get().window_name(start));
     // 同组其余的卡、这张卡再往后的场次：马上并发去读

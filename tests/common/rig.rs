@@ -161,7 +161,12 @@ impl Rig {
             let g = &st.gate;
             out += &format!(
                 "快照：{} 张在列、第 {} 份、{} 页、每 {} 毫秒一次、失败“{}”；交易所上 {} 张\n",
-                g.listed.len(), g.snap.done, g.snap.pages, g.snap.every_ms, g.snap.failed, self.sim.open().len()
+                g.listed.len(),
+                g.snap.done,
+                g.snap.pages,
+                g.snap.every_ms,
+                g.snap.failed,
+                self.sim.open().len()
             );
         }
         out += &format!(

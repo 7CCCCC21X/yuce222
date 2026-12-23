@@ -160,7 +160,9 @@ fn a_crash_loses_nothing() {
     r.sim.fill(&s, 2, 3);
     r.crash();
     r.start();
-    r.wait("重启后读到停机期间的成交", 20, || r.pair(&s).is_some_and(|p| p.down.as_ref().unwrap().filled.0 == 3 * common::sim::E18));
+    r.wait("重启后读到停机期间的成交", 20, || {
+        r.pair(&s).is_some_and(|p| p.down.as_ref().unwrap().filled.0 == 3 * common::sim::E18)
+    });
     let after: Vec<_> = r.sim.open_on(&s).iter().map(|o| o.hash.clone()).collect();
     assert_eq!((after.len(), r.sim.orders_on(&s).len()), (before.len(), 4), "原单都留着，没有重挂");
     r.wait("到点照撤", 30, || r.sim.open_on(&s).is_empty());

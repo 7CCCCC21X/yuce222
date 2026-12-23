@@ -16,10 +16,10 @@ use crate::network::api::{OrderRow, Predict};
 use crate::network::http_client::Http;
 use crate::network::rpc::{Chain, ChainError};
 use crate::order::pair::{LegState, Pair, Phase};
+use crate::risk::Pause;
 use crate::signing::contracts::Venue;
 use crate::signing::order::salt;
 use crate::signing::Wallet;
-use crate::risk::Pause;
 use crate::storage::backup::{backup, list, stem_of, verify};
 use crate::storage::lock::{lock_path, InstanceLock};
 use crate::storage::Store;
@@ -79,7 +79,9 @@ pub fn read_env_file(path: &Path) -> Result<Env, String> {
 pub fn environment(file: Option<&Path>) -> Result<Env, String> {
     let mut env = file.map_or(Ok(Env::new()), read_env_file)?;
     env.extend(std::env::vars());
-    for dir in ["CREDENTIALS_DIRECTORY", "SECRETS_DIR"].map(|d| env.get(d).filter(|d| !d.trim().is_empty()).map(|d| PathBuf::from(d.trim()))) {
+    for dir in
+        ["CREDENTIALS_DIRECTORY", "SECRETS_DIR"].map(|d| env.get(d).filter(|d| !d.trim().is_empty()).map(|d| PathBuf::from(d.trim())))
+    {
         let Some(dir) = dir else { continue };
         for name in SECRET_NAMES {
             let path = dir.join(name);
@@ -101,7 +103,8 @@ fn effective(env: &Env) -> Config {
 }
 
 fn open_ledger(path: &Path) -> Result<Connection, String> {
-    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| format!("{} 打不开：{e}", path.display()))?;
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| format!("{} 打不开：{e}", path.display()))?;
     let _ = c.busy_timeout(Duration::from_secs(5));
     Ok(c)
 }
@@ -140,7 +143,18 @@ fn link(config: Config, rt: &tokio::runtime::Handle) -> Result<Link, String> {
     let wallet = Wallet::from_config(&config.secrets, &config.identity)?.ok_or("没有配置 PREDICT_PRIVATE_KEY")?;
     let wallet = Arc::new(wallet);
     let metrics = Arc::new(Metrics::default());
-    let api = Predict::new(&config.api_base, &config.secrets.api_keys, wallet.clone(), false, limits_of(&config), config.orders_page, Clock::system(), metrics.clone(), rt, rt)?;
+    let api = Predict::new(
+        &config.api_base,
+        &config.secrets.api_keys,
+        wallet.clone(),
+        false,
+        limits_of(&config),
+        config.orders_page,
+        Clock::system(),
+        metrics.clone(),
+        rt,
+        rt,
+    )?;
     let chain = Chain::new(Http::new(rt), config.secrets.rpc_urls.clone(), wallet.clone(), config.dry_run, metrics);
     Ok(Link { config, wallet, api, chain })
 }
@@ -154,7 +168,13 @@ pub fn check(env: &Env, account: bool) -> Done {
     let c = effective(env);
     line(c.safe.is_empty(), "配置", if c.safe.is_empty() { "全部变量读通".to_string() } else { format!("安全模式\n{}", c.safe) });
     warn_unknown(env);
-    println!("   模式：{}；预挂开关 {}；接口 {}；账本 {}", if c.dry_run { "模拟运行（DRY_RUN=true）" } else { "真实环境" }, if c.preopen.enabled { "开" } else { "关" }, c.api_base, c.db.display());
+    println!(
+        "   模式：{}；预挂开关 {}；接口 {}；账本 {}",
+        if c.dry_run { "模拟运行（DRY_RUN=true）" } else { "真实环境" },
+        if c.preopen.enabled { "开" } else { "关" },
+        c.api_base,
+        c.db.display()
+    );
     match open_ledger(&c.db) {
         Ok(db) => {
             let (rows, odd) = records(&db)?;
@@ -185,7 +205,15 @@ pub fn check(env: &Env, account: bool) -> Done {
         }
         if let Some(account) = l.config.identity.account {
             match l.chain.account_owner(account.into()).await {
-                Ok(o) => line(o == l.wallet.signer, "账户归属", if o == l.wallet.signer { "私钥是这个账户的控制钥匙".to_string() } else { format!("链上记录的控制钥匙是 {}", o.to_checksum(None)) }),
+                Ok(o) => line(
+                    o == l.wallet.signer,
+                    "账户归属",
+                    if o == l.wallet.signer {
+                        "私钥是这个账户的控制钥匙".to_string()
+                    } else {
+                        format!("链上记录的控制钥匙是 {}", o.to_checksum(None))
+                    },
+                ),
                 Err(e) => line(false, "账户归属", e),
             }
         }
@@ -200,7 +228,11 @@ pub fn check(env: &Env, account: bool) -> Done {
         }
         for v in Venue::ALL {
             match l.chain.allowance(v).await {
-                Ok(n) => line(n >= 100 * WEI as u128, &format!("授权 {}", v.name()), if n > 1_000_000 * WEI as u128 { "不限".to_string() } else { format!("${}", Usd(n as i128)) }),
+                Ok(n) => line(
+                    n >= 100 * WEI as u128,
+                    &format!("授权 {}", v.name()),
+                    if n > 1_000_000 * WEI as u128 { "不限".to_string() } else { format!("${}", Usd(n as i128)) },
+                ),
                 Err(e) => line(false, &format!("授权 {}", v.name()), e),
             }
         }
@@ -254,7 +286,8 @@ pub fn settings(env: &Env) -> Done {
     println!("| 变量 | 说明 | 现在的值 |\n|---|---|---|");
     for s in keys::all() {
         let v = keys::value_of(&c, &s.key);
-        let shown = keys::inherited(&c, &s.key).map_or_else(|| if v.is_empty() { "（空）".into() } else { v }, |i| format!("跟共用（{i}）"));
+        let shown =
+            keys::inherited(&c, &s.key).map_or_else(|| if v.is_empty() { "（空）".into() } else { v }, |i| format!("跟共用（{i}）"));
         println!("| `{}` | {}。{} | {shown} |", s.key, s.label, s.hint.replace('\n', " ").replace("  ", ""));
     }
     Ok(())
@@ -298,7 +331,9 @@ pub fn hash_password() -> Done {
 
 /// 单子的盐对得上预挂程序的算法。
 fn by_preopen(wallet: &Wallet, r: &OrderRow) -> bool {
-    let (Ok(want), true) = (r.salt.parse::<u64>(), r.bid && r.amount > 0 && r.expires > 0 && r.amount % WEI as u128 == 0) else { return false };
+    let (Ok(want), true) = (r.salt.parse::<u64>(), r.bid && r.amount > 0 && r.expires > 0 && r.amount % WEI as u128 == 0) else {
+        return false;
+    };
     let shares = r.amount / WEI as u128;
     if r.stake % shares != 0 || (r.stake / shares) % CENT_WEI as u128 != 0 || r.stake / shares >= WEI as u128 {
         return false;
@@ -318,7 +353,9 @@ fn real(env: &Env) -> Env {
 pub fn handover_check(env: &Env) -> Done {
     let c = effective(&real(env));
     let known: HashSet<String> = match open_ledger(&c.db).and_then(|d| records(&d)) {
-        Ok((rows, _)) => rows.iter().flat_map(|p| p.legs().flat_map(|(_, l)| [l.hash.to_string(), l.api_hash.clone()]).collect::<Vec<_>>()).collect(),
+        Ok((rows, _)) => {
+            rows.iter().flat_map(|p| p.legs().flat_map(|(_, l)| [l.hash.to_string(), l.api_hash.clone()]).collect::<Vec<_>>()).collect()
+        }
         Err(_) => HashSet::new(),
     };
     println!("账本 {}：认得 {} 张单", c.db.display(), known.len());
@@ -330,9 +367,22 @@ pub fn handover_check(env: &Env) -> Done {
     }
     let mine = rows.iter().filter(|r| known.contains(&r.hash)).count();
     let old: Vec<&OrderRow> = rows.iter().filter(|r| !known.contains(&r.hash) && by_preopen(&l.wallet, r)).collect();
-    println!("账户 {} 现在有 {} 张挂单：\n  账本里有的 {mine} 张\n  预挂程序挂的、账本里没有的 {} 张\n  其他策略或手动的 {} 张", l.wallet.maker_text(), rows.len(), old.len(), rows.len() - mine - old.len());
+    println!(
+        "账户 {} 现在有 {} 张挂单：\n  账本里有的 {mine} 张\n  预挂程序挂的、账本里没有的 {} 张\n  其他策略或手动的 {} 张",
+        l.wallet.maker_text(),
+        rows.len(),
+        old.len(),
+        rows.len() - mine - old.len()
+    );
     for r in old.iter().take(20) {
-        println!("    #{} 市场 {} {}¢ × {}，签名 {} 到期", r.id, r.market_id, Usd(r.stake as i128 * 100).0 / r.amount as i128, Shares(r.amount), stamp(r.expires * 1000, true));
+        println!(
+            "    #{} 市场 {} {}¢ × {}，签名 {} 到期",
+            r.id,
+            r.market_id,
+            Usd(r.stake as i128 * 100).0 / r.amount as i128,
+            Shares(r.amount),
+            stamp(r.expires * 1000, true)
+        );
     }
     if !old.is_empty() {
         println!("\n旧机器人的预挂还在挂单，或者它的账本还没有迁移过来。先按“切换方案”停掉旧预挂、迁移账本，再启动本程序。");
@@ -381,7 +431,9 @@ impl Scratch {
         }
         give(&self.0)?;
         // SAFETY: 只改本进程的身份，此时还没有别的线程；顺序是先组后用户，改完核对。
-        let ok = unsafe { libc::setgroups(0, std::ptr::null()) == 0 && libc::setgid(gid) == 0 && libc::setuid(uid) == 0 && libc::geteuid() == uid };
+        let ok = unsafe {
+            libc::setgroups(0, std::ptr::null()) == 0 && libc::setgid(gid) == 0 && libc::setuid(uid) == 0 && libc::geteuid() == uid
+        };
         if ok {
             Ok(())
         } else {
@@ -441,7 +493,11 @@ fn fetch(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
 fn merge(copy: &Path, from: &Path) -> Result<Connection, String> {
     let c = Connection::open(copy).map_err(|e| e.to_string())?;
     let ok: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(|e| format!("{} 不完整：{e}", from.display()))?;
-    if ok == "ok" { Ok(c) } else { Err(format!("{} 不完整：{ok}", from.display())) }
+    if ok == "ok" {
+        Ok(c)
+    } else {
+        Err(format!("{} 不完整：{ok}", from.display()))
+    }
 }
 
 pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> Done {
@@ -477,7 +533,9 @@ pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> 
     let _ = std::fs::remove_file(&temp);
     {
         let mut new = Connection::open(&temp).map_err(|e| e.to_string())?;
-        rusqlite::backup::Backup::new(&old, &mut new).and_then(|b| b.run_to_completion(1024, Duration::from_millis(1), None)).map_err(|e| format!("复制没成：{e}"))?;
+        rusqlite::backup::Backup::new(&old, &mut new)
+            .and_then(|b| b.run_to_completion(1024, Duration::from_millis(1), None))
+            .map_err(|e| format!("复制没成：{e}"))?;
         new.pragma_update(None, "journal_mode", "DELETE").map_err(|e| e.to_string())?;
     }
     if verify(&temp)? as usize != rows.len() + odd.len() {
@@ -498,11 +556,18 @@ pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> 
         Config::from_env(&merged(env, &mine)).map_err(|e| format!("旧控制台保存的设置读不通：{e}。先不带状态库迁移，再在新控制台里填"))?;
         imported = mine.len();
         let new = Connection::open(&temp).map_err(|e| e.to_string())?;
-        new.execute("INSERT INTO settings VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET body=excluded.body", (SAVED, json!(mine).to_string())).map_err(|e| e.to_string())?;
+        new.execute(
+            "INSERT INTO settings VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET body=excluded.body",
+            (SAVED, json!(mine).to_string()),
+        )
+        .map_err(|e| e.to_string())?;
     }
     std::fs::rename(&temp, &to).map_err(|e| format!("改名没成：{e}"))?;
     let count = |f: &dyn Fn(&&Pair) -> bool| rows.iter().filter(f).count();
-    let resting: usize = rows.iter().map(|p| p.legs().filter(|(_, l)| matches!(l.state, LegState::Open | LegState::Unknown | LegState::Placing)).count()).sum();
+    let resting: usize = rows
+        .iter()
+        .map(|p| p.legs().filter(|(_, l)| matches!(l.state, LegState::Open | LegState::Unknown | LegState::Placing)).count())
+        .sum();
     println!("已复制到 {}：\n  记录 {} 条（挂着 {}、没结清 {}、已结清 {}），可能还挂着 {resting} 张单\n  读不懂 {} 条（原样保留，启动时会提醒）\n  控制台设置 {imported} 项（实盘开关 LIVE 不搬，要重新打开）",
         to.display(), rows.len(), count(&|p| p.phase == Phase::Active), count(&|p| !p.accounted), count(&|p| p.accounted), odd.len());
     for (slug, why) in odd.iter().take(10) {
@@ -550,14 +615,19 @@ pub fn restore(env: &Env, from: &Path) -> Done {
     // 备份之后的止损、暂停、退出登录都不在里面：恢复出来先暂停，旧的登录作废
     let pause = Pause { why: "刚从备份恢复，核对过再手动恢复".into(), at: now, emergency: false };
     source
-        .execute("INSERT INTO settings VALUES ('paused',?1) ON CONFLICT(key) DO UPDATE SET body=excluded.body", [pause.to_json().to_string()])
+        .execute(
+            "INSERT INTO settings VALUES ('paused',?1) ON CONFLICT(key) DO UPDATE SET body=excluded.body",
+            [pause.to_json().to_string()],
+        )
         .and_then(|_| source.execute("DELETE FROM settings WHERE key=?1", [crate::web::server::SESSIONS]))
         .map_err(|e| e.to_string())?;
     let temp = c.db.with_extension("restoring");
     let _ = std::fs::remove_file(&temp);
     {
         let mut new = Connection::open(&temp).map_err(|e| e.to_string())?;
-        rusqlite::backup::Backup::new(&source, &mut new).and_then(|b| b.run_to_completion(1024, Duration::from_millis(1), None)).map_err(|e| format!("复制没成：{e}"))?;
+        rusqlite::backup::Backup::new(&source, &mut new)
+            .and_then(|b| b.run_to_completion(1024, Duration::from_millis(1), None))
+            .map_err(|e| format!("复制没成：{e}"))?;
         new.pragma_update(None, "journal_mode", "DELETE").map_err(|e| e.to_string())?;
     }
     verify(&temp)?;
@@ -596,7 +666,9 @@ pub fn approve(env: &Env, what: &str) -> Done {
         return Err(format!("配置有问题，先改好：{}", c.safe));
     }
     if c.dry_run {
-        return Err("现在是模拟运行（DRY_RUN=true），不发任何链上交易。要授权，先在配置里写 DRY_RUN=false（LIVE 可以继续关着，不会下单）".into());
+        return Err(
+            "现在是模拟运行（DRY_RUN=true），不发任何链上交易。要授权，先在配置里写 DRY_RUN=false（LIVE 可以继续关着，不会下单）".into()
+        );
     }
     let max = (c.redeem_max_gwei_milli.max(0) as u128) * 1_000_000;
     let rt = runtime()?;
@@ -607,7 +679,11 @@ pub fn approve(env: &Env, what: &str) -> Done {
             println!("✅ {name}：已经有了");
             continue;
         }
-        print!("⚠️ {name}：要发一笔链上交易，允许合约 {} 动用这个账户的{}。输入“同意”继续，其他跳过：", spender.to_checksum(None), if usdt { " USDT（不限额度）" } else { "结果代币" });
+        print!(
+            "⚠️ {name}：要发一笔链上交易，允许合约 {} 动用这个账户的{}。输入“同意”继续，其他跳过：",
+            spender.to_checksum(None),
+            if usdt { " USDT（不限额度）" } else { "结果代币" }
+        );
         let _ = std::io::stdout().flush();
         let mut text = String::new();
         std::io::stdin().lock().read_line(&mut text).map_err(|e| e.to_string())?;
@@ -675,7 +751,11 @@ mod tests {
         let mut env = Env::new();
         env.insert("DATA_DIR".into(), dir.path().join("new").display().to_string());
         env.insert("DRY_RUN".into(), "false".into());
-        let untouched: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|f| (f.file_name(), std::fs::read(f.path()).unwrap_or_default())).collect();
+        let untouched: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|f| (f.file_name(), std::fs::read(f.path()).unwrap_or_default()))
+            .collect();
         // 演练写在单独的文件里，可以反复做
         migrate(&env, &old, Some(&state), true).unwrap();
         migrate(&env, &old, Some(&state), true).unwrap();

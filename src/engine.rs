@@ -88,7 +88,8 @@ impl State {
         self.frozen.get(window).is_some_and(|rows| rows.iter().any(|id| self.holds_ladder(*id)))
     }
     fn holds_ladder(&self, id: Rid) -> bool {
-        self.kept.get(&id) == Some(&Kept::Ladder) && self.book.get(id).is_some_and(|p| p.phase == crate::order::pair::Phase::Active || !p.accounted)
+        self.kept.get(&id) == Some(&Kept::Ladder)
+            && self.book.get(id).is_some_and(|p| p.phase == crate::order::pair::Phase::Active || !p.accounted)
     }
 
     /// 这一场还有按旧档位表留着的单。
@@ -154,7 +155,14 @@ pub struct Tasks {
 
 impl Default for Tasks {
     fn default() -> Tasks {
-        Tasks { stop: watch::Sender::new(false), last: watch::Sender::new(false), running: Arc::default(), urgent: Arc::default(), idle: Arc::default(), panics: Arc::default() }
+        Tasks {
+            stop: watch::Sender::new(false),
+            last: watch::Sender::new(false),
+            running: Arc::default(),
+            urgent: Arc::default(),
+            idle: Arc::default(),
+            panics: Arc::default(),
+        }
     }
 }
 
@@ -418,7 +426,10 @@ impl Engine {
             let _guard = guard;
             if AssertUnwindSafe(f).catch_unwind().await.is_err() {
                 panics.fetch_add(1, Ordering::Relaxed);
-                notes.tell(&format!("stall:once:{name}"), format!("⚠️ 内部任务“{name}”有一次崩溃了，其余照常；涉及的单由撤单循环接着核对。请把日志发给开发者"));
+                notes.tell(
+                    &format!("stall:once:{name}"),
+                    format!("⚠️ 内部任务“{name}”有一次崩溃了，其余照常；涉及的单由撤单循环接着核对。请把日志发给开发者"),
+                );
             }
         });
     }

@@ -70,7 +70,8 @@ fn host_cpu() -> (f64, f64) {
 }
 
 fn meminfo(key: &str) -> f64 {
-    read("/proc/meminfo").lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()).unwrap_or(0.0) / 1024.0
+    read("/proc/meminfo").lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()).unwrap_or(0.0)
+        / 1024.0
 }
 
 fn disk(path: &std::path::Path) -> Option<(f64, f64)> {

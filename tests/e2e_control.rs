@@ -150,7 +150,9 @@ fn the_loss_line_trips_and_survives_a_restart() {
     r.sim.fill(&s, 1, 20);
     r.until(NOON + 15 * MIN);
     r.sim.resolve(&s, 2); // 涨 20 份全亏：−$9.80
-    r.wait("触发止损，撤掉全部挂单", 40, || r.eng().blocked().is_some_and(|w| w.contains("预挂止损")) && r.sim.open().is_empty());
+    r.wait("触发止损，撤掉全部挂单", 40, || {
+        r.eng().blocked().is_some_and(|w| w.contains("预挂止损")) && r.sim.open().is_empty()
+    });
     let placed = r.sim.orders().len();
     r.restart();
     r.pass(MIN);
@@ -173,7 +175,11 @@ fn a_card_line_stops_that_card_alone() {
     r.pass(6 * MIN);
     assert!(resting(&r, "BTC-5M") == 0 && resting(&r, "ETH-5M") > 0);
     let live = r.eng().live();
-    let why = { let e = r.eng(); let st = e.lock(); e.judge(&st, &live, |j| j.withdrawing()) };
+    let why = {
+        let e = r.eng();
+        let st = e.lock();
+        e.judge(&st, &live, |j| j.withdrawing())
+    };
     assert_eq!(why, None, "整体没有停");
 }
 
@@ -190,7 +196,8 @@ fn the_old_robot_and_this_one_never_share_an_account() {
         // 把那些单搬到新的模拟交易所里，账本换成新的
         let from = first.sim.st.lock();
         let mut to = r.sim.st.lock();
-        (to.markets, to.by_slug, to.orders, to.by_id) = (from.markets.clone(), from.by_slug.clone(), from.orders.clone(), from.by_id.clone());
+        (to.markets, to.by_slug, to.orders, to.by_id) =
+            (from.markets.clone(), from.by_slug.clone(), from.orders.clone(), from.by_id.clone());
     }
     for (k, v) in env {
         if !matches!(k.as_str(), "PREDICT_API_BASE" | "BSC_RPC_URL" | "PREOPEN_DB" | "BACKUP_DIR") {
@@ -249,7 +256,13 @@ fn a_win_is_redeemed_once() {
 
 #[test]
 fn a_dry_run_sends_nothing() {
-    let mut o = Opts { at: NOON + 10_000, speed: 20.0, lag_ms: 3_000, ahead_min: 30, env: env(&[("DRY_RUN", "true"), ("PREOPEN_LEVELS", "47x10")]) };
+    let mut o = Opts {
+        at: NOON + 10_000,
+        speed: 20.0,
+        lag_ms: 3_000,
+        ahead_min: 30,
+        env: env(&[("DRY_RUN", "true"), ("PREOPEN_LEVELS", "47x10")]),
+    };
     o.env.push(("PREOPEN_AHEAD_MINUTES", "30".into()));
     let mut r = Rig::prepare(o);
     r.env.insert("PREOPEN_DRY_DB".into(), r.dir.path().join("dry.sqlite3").display().to_string());
@@ -290,7 +303,9 @@ fn a_database_locked_by_someone_else() {
     let other = rusqlite::Connection::open(r.eng().store.path()).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
     let s = slug(NOON + 10 * MIN);
-    r.wait("锁着的时候照样到点撤单", 60, || r.clock.now_ms() > NOON + 10 * MIN - 9_000 || r.sim.open_on(&s).is_empty() && r.sim.orders_on(&s).len() == 2);
+    r.wait("锁着的时候照样到点撤单", 60, || {
+        r.clock.now_ms() > NOON + 10 * MIN - 9_000 || r.sim.open_on(&s).is_empty() && r.sim.orders_on(&s).len() == 2
+    });
     assert!(r.sim.open_on(&s).is_empty() && r.clock.now_ms() < NOON + 10 * MIN - 9_000);
     other.execute_batch("ROLLBACK").unwrap();
     r.wait("放开后写回去", 20, || r.eng().store.backlog() == 0 && !r.eng().store.is_failing());

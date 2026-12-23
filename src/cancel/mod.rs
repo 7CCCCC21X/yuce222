@@ -273,7 +273,8 @@ fn after(eng: &Arc<Engine>, rows: &[Rid], out: &Outcome, count: bool) {
     let today = beijing_day(now);
     let unsent: HashSet<&str> = out.left.iter().map(String::as_str).collect();
     let mute = if out.refused { 0 } else { out.failed.len() } + out.unanswered.len();
-    let unheard: HashSet<&str> = if mute > SINGLES_MAX { out.failed.iter().chain(&out.unanswered).map(String::as_str).collect() } else { HashSet::new() };
+    let unheard: HashSet<&str> =
+        if mute > SINGLES_MAX { out.failed.iter().chain(&out.unanswered).map(String::as_str).collect() } else { HashSet::new() };
     let many = out.removed.len() + out.noop.len() + out.missed() + out.unanswered.len() > BULK_MIN;
     let mut look = vec![];
     {

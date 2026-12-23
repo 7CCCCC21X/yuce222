@@ -486,7 +486,10 @@ impl Config {
             if self.safe.is_empty() {
                 "没有配置 PREDICT_PRIVATE_KEY".into()
             } else {
-                format!("PREDICT_PRIVATE_KEY、PREDICT_ACCOUNT 或 PREDICT_CHAIN_ID 填得不对，见安全模式的说明：{}", self.safe.replace('\n', "；"))
+                format!(
+                    "PREDICT_PRIVATE_KEY、PREDICT_ACCOUNT 或 PREDICT_CHAIN_ID 填得不对，见安全模式的说明：{}",
+                    self.safe.replace('\n', "；")
+                )
             }
         })
     }

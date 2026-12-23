@@ -267,7 +267,11 @@ async fn pass(eng: &Arc<Engine>) -> Result<(), String> {
     if !odd.is_empty() {
         let more = reread(eng, odd).await;
         if more > 0 {
-            eng.notes.tell_every("preopen:reconcile:fixed", 0, format!("✅ 对账：重新读取后补记了 {more} 张单漏掉的成交，盈亏和止损已按它重算"));
+            eng.notes.tell_every(
+                "preopen:reconcile:fixed",
+                0,
+                format!("✅ 对账：重新读取后补记了 {more} 张单漏掉的成交，盈亏和止损已按它重算"),
+            );
         }
     }
     Ok(())
@@ -304,7 +308,10 @@ fn compare(eng: &Engine, fills: Vec<Fill>, start: i64, end: i64, now: i64) -> Ha
     let shown = news.iter().take(5).map(|x| format!("· {}", x.text)).collect::<Vec<_>>().join("\n");
     let more = if news.len() > 5 { format!("（共 {} 处，只列前 5 处）", news.len()) } else { String::new() };
     eng.notes.forget("preopen:reconcile");
-    eng.notes.tell("preopen:reconcile", format!("⚠️ 对账：Predict 上的成交和账本对不上{more}。正在重新读取这几场的订单记录，真有漏记的会补上：\n{shown}"));
+    eng.notes.tell(
+        "preopen:reconcile",
+        format!("⚠️ 对账：Predict 上的成交和账本对不上{more}。正在重新读取这几场的订单记录，真有漏记的会补上：\n{shown}"),
+    );
     let windows: HashSet<String> = news.iter().map(|x| x.window.clone()).collect();
     d.told.extend(news.into_iter().map(|x| (x.key, now)));
     eng.store.set(TOLD, Some(&json!(d.told)));
@@ -316,7 +323,8 @@ async fn reread(eng: &Arc<Engine>, windows: HashSet<String>) -> usize {
     let legs: Vec<(u64, Side)> = {
         let st = eng.lock();
         let rows = windows.iter().flat_map(|w| st.book.window(w));
-        rows.flat_map(|(id, p)| p.legs().filter(|(_, l)| !l.state.never_placed()).map(move |(side, _)| (id, side)).collect::<Vec<_>>()).collect()
+        rows.flat_map(|(id, p)| p.legs().filter(|(_, l)| !l.state.never_placed()).map(move |(side, _)| (id, side)).collect::<Vec<_>>())
+            .collect()
     };
     let mut more = 0;
     for (id, side) in legs {

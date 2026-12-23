@@ -269,7 +269,11 @@ fn mind_the_clock(eng: &Engine) {
         eng.bells.cancel.notify_one();
     }
     if let Some((low, high)) = eng.clock.server_offset_ms().filter(|(low, high)| *low > 60_000 || *high < -2_000) {
-        let how = if low > 0 { format!("慢了至少 {} 秒，差得太多，没有自动调整", low / 1000) } else { format!("快了至少 {} 秒，撤单会偏早", -high / 1000) };
+        let how = if low > 0 {
+            format!("慢了至少 {} 秒，差得太多，没有自动调整", low / 1000)
+        } else {
+            format!("快了至少 {} 秒，撤单会偏早", -high / 1000)
+        };
         eng.notes.tell_every("clock:far", 6 * 3_600_000, format!("⚠️ 本机时间比 Predict {how}。请马上检查服务器的校时服务"));
     }
 }

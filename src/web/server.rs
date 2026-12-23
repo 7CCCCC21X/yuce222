@@ -83,8 +83,13 @@ impl Web {
     /// 只认写在配置里的主机名和本机地址，防止别的网站把域名解析到本机来冒用。
     fn host_ok(&self, headers: &HeaderMap) -> bool {
         let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else { return false };
-        let name = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.split(':').next().unwrap_or("") };
-        matches!(name, "localhost" | "127.0.0.1" | "::1") || self.auth.hosts.iter().any(|h| h.eq_ignore_ascii_case(name) || h.eq_ignore_ascii_case(host))
+        let name = if host.starts_with('[') {
+            host.split(']').next().unwrap_or("").trim_start_matches('[')
+        } else {
+            host.split(':').next().unwrap_or("")
+        };
+        matches!(name, "localhost" | "127.0.0.1" | "::1")
+            || self.auth.hosts.iter().any(|h| h.eq_ignore_ascii_case(name) || h.eq_ignore_ascii_case(host))
     }
 
     /// 后台：量系统状况、把最新状态推给打开着的页面。
@@ -159,14 +164,27 @@ async fn signed_in(State(web): State<Shared>, mut req: Request, next: Next) -> R
 /// 请求从哪里来。直接连上的看对端地址；从本机的隧道或反向代理来的，看它转告的最后一个地址
 /// （前面的可能是对方自己写上去的）。
 fn address(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
-    let told = headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).last().and_then(|v| v.rsplit(',').next()?.trim().parse().ok());
+    let told = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .next_back()
+        .and_then(|v| v.rsplit(',').next()?.trim().parse().ok());
     told.filter(|_| peer.ip().to_canonical().is_loopback()).unwrap_or(peer.ip())
 }
 
-async fn login(State(web): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(v): Json<Value>) -> Response {
+async fn login(
+    State(web): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(v): Json<Value>,
+) -> Response {
     let now = web.eng().now();
     if web.auth.password_hash.is_empty() {
-        return say(StatusCode::SERVICE_UNAVAILABLE, "还没有设置口令：在服务器上运行 predict-preopen hash-password，把结果写进 WEB_PASSWORD_HASH");
+        return say(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "还没有设置口令：在服务器上运行 predict-preopen hash-password，把结果写进 WEB_PASSWORD_HASH",
+        );
     }
     let at = address(peer, &headers);
     let from = web.sessions.source(cookie(&headers, DEVICE).as_deref(), at, now);
@@ -211,7 +229,11 @@ async fn login(State(web): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketA
     web.save_sessions();
     tracing::info!("控制台登录：{user}{}（来自 {at}）", if role == Role::Viewer { "（只读）" } else { "" });
     if device.is_some() {
-        web.eng().notes.tell_every(&format!("web:login:{}", s.id), 0, format!("🔐 控制台有一台新设备登录（{user}，来自 {at}）。不是你的话：马上换口令，并在控制台点“全部退出”"));
+        web.eng().notes.tell_every(
+            &format!("web:login:{}", s.id),
+            0,
+            format!("🔐 控制台有一台新设备登录（{user}，来自 {at}）。不是你的话：马上换口令，并在控制台点“全部退出”"),
+        );
     }
     let secure = if headers.get("x-forwarded-proto").is_some_and(|p| p == "https") { "; Secure" } else { "" };
     let mut res = Json(me_json(&s)).into_response();
@@ -338,7 +360,12 @@ async fn apply(State(web): State<Shared>, Extension(s): Extension<Session>, Json
 }
 
 /// 人工操作。要紧的必须带 `confirm: true`。
-async fn act(State(web): State<Shared>, Extension(s): Extension<Session>, axum::extract::Path(what): axum::extract::Path<String>, Json(v): Json<Value>) -> Response {
+async fn act(
+    State(web): State<Shared>,
+    Extension(s): Extension<Session>,
+    axum::extract::Path(what): axum::extract::Path<String>,
+    Json(v): Json<Value>,
+) -> Response {
     let who = format!("控制台 {}", s.user);
     let c = &web.control;
     let sure = v.get("confirm").and_then(Value::as_bool) == Some(true);
@@ -359,7 +386,9 @@ async fn act(State(web): State<Shared>, Extension(s): Extension<Session>, axum::
             };
             Ok(c.cancel(&who, pick).await)
         }
-        "redeem" => c.redeem(&who).await.map(|r| if r.lines.is_empty() { format!("没有可领取的。{}", r.note) } else { r.lines.join("\n") }),
+        "redeem" => {
+            c.redeem(&who).await.map(|r| if r.lines.is_empty() { format!("没有可领取的。{}", r.note) } else { r.lines.join("\n") })
+        }
         "foreign" => match text("how").as_str() {
             "remove" => c.settle_foreign(&who, true).await,
             "ignore" => c.settle_foreign(&who, false).await,

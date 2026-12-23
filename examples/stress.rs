@@ -15,7 +15,7 @@ mod common;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use common::life::{audit, Life};
+use common::life::{audit_calm, Life};
 use common::rig::{env, Opts, Rig, NOON};
 use preopen::metrics::Stage;
 use preopen::util::time::Date;
@@ -43,7 +43,17 @@ fn table(r: &Rig, stages: &[Stage]) {
         }
         let v = serde_json::to_value(&x).unwrap();
         let ms = |k: &str| v[k].as_f64().map_or("—".into(), |n| if n < 10.0 { format!("{n:.3}") } else { format!("{n:.1}") });
-        println!("| {} | {} | {} | {} | {} | {} | {} | {} |", s.label(), v["kind"].as_str().unwrap_or(""), x.count, ms("p50"), ms("p95"), ms("p99"), ms("p999"), ms("max"));
+        println!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            s.label(),
+            v["kind"].as_str().unwrap_or(""),
+            x.count,
+            ms("p50"),
+            ms("p95"),
+            ms("p99"),
+            ms("p999"),
+            ms("max")
+        );
     }
 }
 
@@ -55,7 +65,8 @@ fn filled(n: usize, at: i64, more: &[(&'static str, &str)]) -> Rig {
     let ladder: Vec<String> = (1..levels).map(|i| format!("{}x10", 49 - i)).collect();
     let ladder = ladder.join(",");
     let ahead_text = ahead.to_string();
-    let mut e = env(&[("PREOPEN_MARKETS", "btc5,eth5,bnb5"), ("PREOPEN_LEVELS", &ladder), ("LIVE_ORDERS_PAGE", "150"), ("CORE_THREADS", "2")]);
+    let mut e =
+        env(&[("PREOPEN_MARKETS", "btc5,eth5,bnb5"), ("PREOPEN_LEVELS", &ladder), ("LIVE_ORDERS_PAGE", "150"), ("CORE_THREADS", "2")]);
     e.push(("PREOPEN_AHEAD_MINUTES", ahead_text));
     e.extend(env(more));
     let mut r = Rig::prepare(Opts { at, speed: 1.0, lag_ms: 0, ahead_min: ahead, env: e });
@@ -112,7 +123,7 @@ fn cancel(n: usize) {
         // 相当于几个人同时开着控制台不停刷新
         while !end.load(Ordering::Relaxed) {
             let rows: Vec<_> = me.lock().book.iter().map(|x| x.1.clone()).collect();
-            std::hint::black_box(rows.iter().map(|p| preopen::review::row(p, me.now())).count());
+            rows.iter().for_each(|p| drop(std::hint::black_box(preopen::review::row(p, me.now()))));
             std::hint::black_box(preopen::web::view::unplaced(&me).len());
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -147,10 +158,24 @@ fn cancel(n: usize) {
     busy.join().unwrap();
     let seen = r.sim.seen("remove");
     let got: Vec<i64> = seen.iter().map(|s| s.at_us - at * 1000).collect();
-    let done = { let st = e.lock(); many.iter().filter_map(|id| st.book.get(*id)).map(|p| p.cancel_done_ms - at).collect::<Vec<_>>() };
-    println!("\n同一刻 {} 张：{} 个请求，交易所收到时比计划晚 {:.2}～{:.2} 毫秒，全部确认用了 {} 毫秒，没撤成 {} 档", seen.iter().map(|s| s.ids).sum::<usize>(), seen.len(),
-        *got.iter().min().unwrap_or(&0) as f64 / 1000.0, *got.iter().max().unwrap_or(&0) as f64 / 1000.0, done.iter().max().unwrap_or(&0), done.iter().filter(|d| **d < 0).count());
-    println!("期间 CPU {:.0}%（含模拟交易所和控制台查询），内存 {:.0} MB", (cpu_seconds() - cpu) / wall.elapsed().as_secs_f64() * 100.0, memory_mb());
+    let done = {
+        let st = e.lock();
+        many.iter().filter_map(|id| st.book.get(*id)).map(|p| p.cancel_done_ms - at).collect::<Vec<_>>()
+    };
+    println!(
+        "\n同一刻 {} 张：{} 个请求，交易所收到时比计划晚 {:.2}～{:.2} 毫秒，全部确认用了 {} 毫秒，没撤成 {} 档",
+        seen.iter().map(|s| s.ids).sum::<usize>(),
+        seen.len(),
+        *got.iter().min().unwrap_or(&0) as f64 / 1000.0,
+        *got.iter().max().unwrap_or(&0) as f64 / 1000.0,
+        done.iter().max().unwrap_or(&0),
+        done.iter().filter(|d| **d < 0).count()
+    );
+    println!(
+        "期间 CPU {:.0}%（含模拟交易所和控制台查询），内存 {:.0} MB",
+        (cpu_seconds() - cpu) / wall.elapsed().as_secs_f64() * 100.0,
+        memory_mb()
+    );
     table(&r, &[Stage::Snapshot, Stage::DbCommit]);
 }
 
@@ -163,13 +188,37 @@ fn listing() {
     let start = utc(16, 0, 0);
     let listed = start - 60 * MIN + 5_000;
     r.until(listed - 200);
-    let on = |r: &Rig, level: u32| r.pairs().iter().filter(|p| p.start_ms == start && p.level == level && p.placed_ms > 0).cloned().collect::<Vec<_>>();
+    let on = |r: &Rig, level: u32| {
+        r.pairs().iter().filter(|p| p.start_ms == start && p.level == level && p.placed_ms > 0).cloned().collect::<Vec<_>>()
+    };
     r.until(listed + 8_000);
     let first = on(&r, 0);
     let mut late: Vec<i64> = first.iter().map(|p| p.placed_ms - listed).collect();
     late.sort_unstable();
-    println!("同一刻发布 {} 场，第一档全部挂上：发布后 {}～{} 毫秒；第 2 档 {} 场", first.len(), late.first().unwrap_or(&0), late.last().unwrap_or(&0), on(&r, 1).len());
-    table(&r, &[Stage::Publish, Stage::ListingRead, Stage::Verify, Stage::Risk, Stage::Build, Stage::Sign, Stage::Persist, Stage::PlaceQueue, Stage::PlaceWire, Stage::LocalPlace, Stage::PlaceAnswer, Stage::SeenToPlaced]);
+    println!(
+        "同一刻发布 {} 场，第一档全部挂上：发布后 {}～{} 毫秒；第 2 档 {} 场",
+        first.len(),
+        late.first().unwrap_or(&0),
+        late.last().unwrap_or(&0),
+        on(&r, 1).len()
+    );
+    table(
+        &r,
+        &[
+            Stage::Publish,
+            Stage::ListingRead,
+            Stage::Verify,
+            Stage::Risk,
+            Stage::Build,
+            Stage::Sign,
+            Stage::Persist,
+            Stage::PlaceQueue,
+            Stage::PlaceWire,
+            Stage::LocalPlace,
+            Stage::PlaceAnswer,
+            Stage::SeenToPlaced,
+        ],
+    );
     println!("内存 {:.0} MB", memory_mb());
 }
 
@@ -213,7 +262,17 @@ fn sparse(n: usize) {
     e.bells.cancel.notify_one();
     r.until(from + 20 * 2_500 + 500);
     let seen = r.sim.seen("remove");
-    let asked: Vec<String> = seen.iter().map(|x| format!("{:.1}s×{}{}", (x.at_us / 1000 - from) as f64 / 1000.0, x.ids, if x.status == 200 { String::new() } else { format!("({})", x.status) })).collect();
+    let asked: Vec<String> = seen
+        .iter()
+        .map(|x| {
+            format!(
+                "{:.1}s×{}{}",
+                (x.at_us / 1000 - from) as f64 / 1000.0,
+                x.ids,
+                if x.status == 200 { String::new() } else { format!("({})", x.status) }
+            )
+        })
+        .collect();
     println!("\n交易所收到的撤单请求：{}；被限流 {} 次", asked.join(" "), r.sim.st.lock().limited);
     println!("每 2.5 秒到点一场（{orders} 张），共 20 场，按官方限额：");
     table(&r, &[Stage::CancelTimer, Stage::CancelDrift, Stage::CancelAnswer, Stage::CancelDone]);
@@ -248,7 +307,13 @@ fn quiet(secs: u64) {
     std::thread::sleep(Duration::from_secs(5));
     let (cpu, mem, t) = (cpu_seconds(), memory_mb(), Instant::now());
     std::thread::sleep(Duration::from_secs(secs));
-    println!("{} 张挂着，{secs} 秒：CPU 平均 {:.1}%（含模拟交易所），内存 {mem:.0} → {:.0} MB，任务 {} 个", r.sim.open().len(), (cpu_seconds() - cpu) / t.elapsed().as_secs_f64() * 100.0, memory_mb(), r.eng().tasks_running());
+    println!(
+        "{} 张挂着，{secs} 秒：CPU 平均 {:.1}%（含模拟交易所），内存 {mem:.0} → {:.0} MB，任务 {} 个",
+        r.sim.open().len(),
+        (cpu_seconds() - cpu) / t.elapsed().as_secs_f64() * 100.0,
+        memory_mb(),
+        r.eng().tasks_running()
+    );
 }
 
 /// 写一份有挂着的、撤掉的、成交的、结清的账本。
@@ -271,7 +336,12 @@ fn ledger(to: &str) {
 
 /// 加速长跑：随机成交和故障、中途被杀三次；最后停止新挂、等全部结清，逐单和交易所核对。
 fn soak(secs: u64, speed: f64, seed: u64) {
-    let e = env(&[("PREOPEN_MARKETS", "btc5,eth5,bnb5,btc,eth,bnb"), ("PREOPEN_LEVELS", "48x10,47x10"), ("PREOPEN_AHEAD_MINUTES", "60"), ("LIVE_MAX_ORDER_USD", "100")]);
+    let e = env(&[
+        ("PREOPEN_MARKETS", "btc5,eth5,bnb5,btc,eth,bnb"),
+        ("PREOPEN_LEVELS", "48x10,47x10"),
+        ("PREOPEN_AHEAD_MINUTES", "60"),
+        ("LIVE_MAX_ORDER_USD", "100"),
+    ]);
     let mut r = Rig::new(Opts { at: NOON, speed, lag_ms: 5_000, ahead_min: 60, env: e });
     r.sim.latency_us.store(1_000, Ordering::Relaxed);
     let mut life = Life::new(seed, 2, 150);
@@ -294,13 +364,14 @@ fn soak(secs: u64, speed: f64, seed: u64) {
     r.sim.clear_faults();
     life.trouble = 0;
     // 停止新挂，等挂着的都到点、出结果、结清
+    let calm = r.clock.now_ms();
     let _ = r.block(r.app().control.pause("长跑收尾"));
     let until = r.clock.now_ms() + 90 * MIN;
     while r.clock.now_ms() < until && r.pairs().iter().any(|p| !p.accounted) {
         life.step(&r.sim);
         std::thread::sleep(Duration::from_millis(40));
     }
-    let a = audit(&r);
+    let a = audit_calm(&r, calm);
     let hours = (r.clock.now_ms() - NOON) as f64 / 3_600_000.0;
     let (markets, limited) = {
         let st = r.sim.st.lock();
@@ -315,8 +386,15 @@ fn soak(secs: u64, speed: f64, seed: u64) {
         life.faults,
         r.eng().panics()
     );
-    println!("  到点撤掉 {} 张，交易所确认比计划晚：中位 {}、P99 {}、最大 {} 毫秒（模拟时间，含加速放大）；等到签名到期的 {} 张", a.late.len(), late(0.5), late(0.99), late(1.0), a.expired);
-    println!("  结清 {} 张，盈亏 {:.2}（和交易所记录一致）；没结清 {} 档；内存 {early:.0} → {grown:.0} MB；任务 {} 个", a.settled, a.pnl, r.pairs().iter().filter(|p| !p.accounted).count(), r.eng().tasks_running());
+    println!(
+        "  到点撤掉 {} 张，交易所确认比计划晚：中位 {}、P99 {}、最大 {} 毫秒（模拟时间，含加速放大）；等到签名到期的 {} 张",
+        a.late.len(),
+        late(0.5),
+        late(0.99),
+        late(1.0),
+        a.expired
+    );
+    println!("  结清 {} 张，盈亏 {:.2}（和交易所记录一致）；没结清 {} 档；内存里的记录 {} 条；内存 {early:.0} → {grown:.0} MB（含模拟交易所的全部历史单）；任务 {} 个", a.settled, a.pnl, r.pairs().iter().filter(|p| !p.accounted).count(), r.pairs().len(), r.eng().tasks_running());
     if a.wrong.is_empty() {
         println!("  逐单核对：没有不一致");
     } else {

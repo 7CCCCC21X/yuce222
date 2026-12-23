@@ -46,7 +46,9 @@ impl Fake {
         self.push(json!({"message": {"from": {"id": from}, "chat": {"id": from}, "text": text}}));
     }
     fn press(&self, from: i64, data: &str) {
-        self.push(json!({"callback_query": {"id": "cb", "from": {"id": from}, "data": data, "message": {"chat": {"id": from}, "message_id": 5}}}));
+        self.push(
+            json!({"callback_query": {"id": "cb", "from": {"id": from}, "data": data, "message": {"chat": {"id": from}, "message_id": 5}}}),
+        );
     }
     fn sent(&self) -> Vec<Value> {
         self.calls.lock().iter().filter(|c| c.0 == "sendMessage").map(|c| c.1.clone()).collect()
@@ -69,7 +71,10 @@ async fn api(State(f): State<Arc<Fake>>, Path((bot, method)): Path<(String, Stri
         let mut n = f.busy.lock();
         if *n > 0 {
             *n -= 1;
-            return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"ok": false, "description": "Too Many Requests", "parameters": {"retry_after": 1}})));
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"ok": false, "description": "Too Many Requests", "parameters": {"retry_after": 1}})),
+            );
         }
     }
     if method != "getUpdates" {
@@ -106,7 +111,8 @@ fn talk(before: impl FnOnce(&Fake)) -> Talk {
     let logs = Arc::new(LogRing::default());
     // 每个测试各记各的日志；程序的线程要继承它，所以设成全局（同一进程只有第一个生效）
     let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(RingLayer(logs.clone())));
-    let mut r = Rig::new(Opts { at: NOON + 10_000, speed: 5.0, lag_ms: 3_000, ahead_min: 30, env: env(&[("PREOPEN_AHEAD_MINUTES", "30")]) });
+    let mut r =
+        Rig::new(Opts { at: NOON + 10_000, speed: 5.0, lag_ms: 3_000, ahead_min: 30, env: env(&[("PREOPEN_AHEAD_MINUTES", "30")]) });
     let f = Arc::new(Fake::default());
     before(&f);
     let side = r.app().side().clone();

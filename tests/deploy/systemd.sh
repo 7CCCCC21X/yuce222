@@ -71,7 +71,8 @@ hash=$(in_vm "printf 'console-password-1\nconsole-password-1\n' | predict-preope
 check "口令只留下哈希" "[ -n '$hash' ] && ! echo '$hash' | grep -q console-password"
 printf '%s\n' "$hash" "PREOPEN_15M=on" "PREOPEN_MARKETS=btc5" "PREDICT_API_BASE=http://127.0.0.1:9" "BSC_RPC_URL=http://127.0.0.1:9" |
   docker exec -i "$VM" bash -c "cat >>/etc/predict-preopen/preopen.env"
-in_vm "printf 'sim-key-000000000000' | install -m 640 -g preopen /dev/stdin /etc/predict-preopen/secrets/PREDICT_API_KEY"
+in_vm "echo sim-key-000000000000 | predict-preopen secret PREDICT_API_KEY" >"$T/secret.log" 2>&1
+check "录入密钥：不回显，只有 root 和服务账户能读" "! grep -q sim-key '$T/secret.log' && [ \"\$(in_vm 'stat -c %U:%G:%a:%s /etc/predict-preopen/secrets/PREDICT_API_KEY')\" = root:preopen:640:20 ]"
 in_vm "predict-preopen check-config" >"$T/check.log" 2>&1; code=$?
 check "check-config 读得到配置和密钥" "[ $code = 0 ]"
 [ $code = 0 ] || cat "$T/check.log"
@@ -79,6 +80,7 @@ in_vm "systemctl start predict-preopen predict-preopen-health.timer"
 check "启动，健康检查正常" "well 20"
 one=$(pid)
 check "不是 root 在跑，也没有任何特权" "[ \"\$(in_vm 'stat -c %U /proc/$one')\" = preopen ] && has 'grep -qE \"^CapEff:.0+\$\" /proc/$one/status && grep -qE \"^NoNewPrivs:.1\" /proc/$one/status && grep -qE \"^Seccomp:.2\" /proc/$one/status'"
+check "崩溃不写转储，内存有上限" "has 'grep -qE \"^Max core file size +0 +0\" /proc/$one/limits' && [ \"\$(in_vm 'systemctl show -p MemoryMax --value predict-preopen')\" = 1572864000 ]"
 check "进程参数和环境里没有密钥" "! has 'tr \"\\0\" \" \" </proc/$one/cmdline | grep -q sim-key || tr \"\\0\" \" \" </proc/$one/environ | grep -q sim-key'"
 check "日志里没有密钥" "! has 'journalctl -u predict-preopen --no-pager | grep -q sim-key-0' && ! has 'grep -rq sim-key-0 /var/log/predict-preopen'"
 check "账本和日志文件只有自己读得到" "[ -z \"\$(in_vm 'find /var/lib/predict-preopen /var/log/predict-preopen -type f -perm /077')\" ]"
@@ -113,13 +115,17 @@ second=$(in_vm "basename \$(readlink /opt/predict-preopen/current)")
 check "升级成功，先备份了账本" "[ $code = 0 ] && [ '$first' != '$second' ] && well 5 && has 'ls /var/lib/predict-preopen/backups | grep -q before-update'"
 [ $code = 0 ] || cat "$T/update.log"
 # 坏版本：能回答 version 和 check-config，一运行就退出
-in_vm "cp -a /root/a /root/c && rm /root/c/predict-preopen /root/c/SHA256SUMS && chmod 755 /root /root/a"
+in_vm "cp -a /root/a /root/c && rm /root/c/predict-preopen && chmod 755 /root /root/a && echo '# 坏版本的单元' >>/root/c/deploy/predict-preopen.service"
 docker exec -i "$VM" bash -c "cat >/root/c/predict-preopen && chmod 755 /root/c/predict-preopen" <<'S'
 #!/bin/sh
 case "$*" in *run) exit 1 ;; *) exec /root/a/predict-preopen "$@" ;; esac
 S
+in_vm "bash /root/c/deploy/update.sh" >"$T/sum.log" 2>&1
+check "校验和对不上的包不收" "grep -q 校验和对不上 '$T/sum.log'"
+in_vm "cd /root/c && rm SHA256SUMS && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >/tmp/sums && mv /tmp/sums SHA256SUMS"
 in_vm "bash /root/c/deploy/update.sh" >"$T/bad.log" 2>&1; code=$?
 check "起不来的版本：自动退回原来的，继续运行" "[ $code != 0 ] && [ \"\$(in_vm 'basename \$(readlink /opt/predict-preopen/current)')\" = '$second' ] && well 5"
+check "服务单元也一起退回去了" "grep -q 退回 '$T/bad.log' && ! has 'grep -q 坏版本的单元 /etc/systemd/system/predict-preopen.service'"
 in_vm "bash /opt/predict-preopen/current/deploy/rollback.sh $first" >"$T/rollback.log" 2>&1; code=$?
 check "手动回滚" "[ $code = 0 ] && [ \"\$(in_vm 'basename \$(readlink /opt/predict-preopen/current)')\" = '$first' ] && well 5"
 [ $code = 0 ] || cat "$T/rollback.log"
@@ -130,6 +136,19 @@ in_vm "systemctl stop predict-preopen && predict-preopen restore '$file'" >"$T/r
 in_vm "systemctl start predict-preopen"
 check "从备份恢复后能启动，文件还是服务账户的" "[ $code = 0 ] && well 20 && [ -z \"\$(in_vm 'find /var/lib/predict-preopen ! -user preopen')\" ]"
 [ $code = 0 ] || cat "$T/restore.log"
+check "恢复之后是暂停状态" "has 'runuser -u preopen -- grep -a -q . \$(predict-preopen ledger-path) && predict-preopen verify \$(predict-preopen ledger-path)' && grep -q 暂停 '$T/restore.log'"
+
+echo "== 服务账户被人控制之后，借 root 的命令做不了别的事"
+D=/var/lib/predict-preopen
+in_vm "echo top-secret >/root/only-root && chmod 600 /root/only-root; stat -c %U:%G:%a /etc/shadow /etc/sudoers /root/only-root" >"$T/before"
+in_vm "systemctl stop predict-preopen"
+# 在自己的目录里到处放指向系统文件的链接，然后等管理员来恢复、安装、升级
+in_vm "runuser -u preopen -- sh -c 'mv $D/backups $D/old-backups; ln -s /root $D/backups; ln -s /etc/shadow $D/preopen.dry.sqlite3.new; ln -s /etc/sudoers $D/x.sqlite3; ln -s /root/only-root $D/stolen.sqlite3'"
+in_vm "predict-preopen restore '$D/stolen.sqlite3'; predict-preopen restore '$D/x.sqlite3'; bash /root/a/deploy/install.sh" >"$T/evil.log" 2>&1
+check "系统文件的归属和权限没变" "in_vm 'stat -c %U:%G:%a /etc/shadow /etc/sudoers /root/only-root' | cmp -s - '$T/before'"
+check "root 才能读的内容没有被带出来" "! grep -q top-secret '$T/evil.log' && ! has 'grep -rq top-secret $D /var/log/predict-preopen'"
+in_vm "rm -f $D/backups $D/preopen.dry.sqlite3.new $D/x.sqlite3 $D/stolen.sqlite3; mv $D/old-backups $D/backups; systemctl start predict-preopen"
+check "清掉链接后照常启动" "well 20"
 
 echo "== 断电重启"
 # 直接杀掉，不给任何收尾的机会

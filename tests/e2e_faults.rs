@@ -29,7 +29,8 @@ fn rig(speed: f64, extra: &[(&'static str, &str)]) -> Rig {
 /// 这一场的单实际离开盘口，比计划晚多少毫秒（模拟时间）；还有挂着的返回 None。
 fn lateness(r: &Rig, start: i64) -> Option<i64> {
     let s = slug(start);
-    let gone: Vec<i64> = r.sim.orders_on(&s).iter().filter(|o| o.status != "OPEN").map(|o| if o.removed_ms > 0 { o.removed_ms } else { i64::MAX }).collect();
+    let gone: Vec<i64> =
+        r.sim.orders_on(&s).iter().filter(|o| o.status != "OPEN").map(|o| if o.removed_ms > 0 { o.removed_ms } else { i64::MAX }).collect();
     (!gone.is_empty() && r.sim.open_on(&s).is_empty()).then(|| gone.iter().max().unwrap() - (start - 20_000))
 }
 
@@ -75,7 +76,8 @@ fn a_dead_main_key_hands_over_to_the_spare() {
 #[test]
 fn cancels_never_wait_for_a_login_that_fails() {
     // 凭证 30 分钟到期；登录接口从第 5 分钟起一直坏着
-    let mut r = Rig::prepare(Opts { at: NOON + 10_000, speed: 60.0, lag_ms: 3_000, ahead_min: 60, env: env(&[("PREOPEN_AHEAD_MINUTES", "60")]) });
+    let mut r =
+        Rig::prepare(Opts { at: NOON + 10_000, speed: 60.0, lag_ms: 3_000, ahead_min: 60, env: env(&[("PREOPEN_AHEAD_MINUTES", "60")]) });
     r.sim.st.lock().token_ms = 30 * MIN;
     r.start();
     r.wait("都挂上", 20, || r.sim.open().len() >= 20);
@@ -132,7 +134,12 @@ fn a_whole_batch_fails(fault: Fault, times: usize) {
     let asks = r.sim.seen("remove");
     assert!(took < 9_000, "{fault:?}：用了 {took} 毫秒（10 倍速）");
     let small = asks.iter().filter(|a| a.ids < 5).count();
-    assert!(asks.len() <= times + 4 && small == 0, "{fault:?}：发了 {} 次，其中 {small} 次是一张一张撤：{:?}", asks.len(), asks.iter().map(|a| a.ids).collect::<Vec<_>>());
+    assert!(
+        asks.len() <= times + 4 && small == 0,
+        "{fault:?}：发了 {} 次，其中 {small} 次是一张一张撤：{:?}",
+        asks.len(),
+        asks.iter().map(|a| a.ids).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -292,7 +299,8 @@ fn orders_are_watched_even_when_the_balance_cannot_be_read() {
 #[test]
 fn a_node_that_only_says_it_is_busy_is_passed_over() {
     // 第一个节点永远回“超过限额”，第二个是好的
-    let mut r = Rig::prepare(Opts { at: NOON + 10_000, speed: 20.0, lag_ms: 3_000, ahead_min: 30, env: env(&[("PREOPEN_AHEAD_MINUTES", "30")]) });
+    let mut r =
+        Rig::prepare(Opts { at: NOON + 10_000, speed: 20.0, lag_ms: 3_000, ahead_min: 30, env: env(&[("PREOPEN_AHEAD_MINUTES", "30")]) });
     let good = r.env["BSC_RPC_URL"].clone();
     r.env.insert("BSC_RPC_URL".into(), format!("{good}/limited,{good}"));
     r.start();
@@ -341,7 +349,8 @@ fn a_setting_that_was_not_saved_never_shows_up_later() {
 #[test]
 fn a_gap_in_the_listings_is_looked_past() {
     // 中间 40 分钟的场次从来不发布，之后的照常
-    let mut r = Rig::prepare(Opts { at: NOON + 10_000, speed: 60.0, lag_ms: 3_000, ahead_min: 30, env: env(&[("PREOPEN_AHEAD_MINUTES", "30")]) });
+    let mut r =
+        Rig::prepare(Opts { at: NOON + 10_000, speed: 60.0, lag_ms: 3_000, ahead_min: 30, env: env(&[("PREOPEN_AHEAD_MINUTES", "30")]) });
     let gap = (NOON + 35 * MIN, NOON + 75 * MIN);
     r.sim.st.lock().never_listed = gap;
     r.start();
@@ -367,7 +376,12 @@ fn old_fills_leave_memory_but_not_the_books() {
     let eng = r.eng();
     let rows = r.block(preopen::review::rows_between(&eng, "", "")).unwrap();
     let same: Vec<_> = rows.iter().filter(|x| x.window == p.window).map(|x| (x.slug.clone(), x.pnl, x.accounted)).collect();
-    assert!(rows.iter().any(|x| x.slug == p.slug && x.pnl == p.pnl), "复盘照样看得到，数字不变：{} 条，这一场 {same:?}，原来 {}", rows.len(), p.pnl);
+    assert!(
+        rows.iter().any(|x| x.slug == p.slug && x.pnl == p.pnl),
+        "复盘照样看得到，数字不变：{} 条，这一场 {same:?}，原来 {}",
+        rows.len(),
+        p.pnl
+    );
     let old = r.block(eng.store.history(0, i64::MAX)).unwrap();
     assert!(old.iter().any(|x| x.slug == p.slug && x.pnl == p.pnl && x.result == p.result));
     // 赢的那场还没领：领取时仍认得它

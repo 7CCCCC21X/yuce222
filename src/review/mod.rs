@@ -378,7 +378,8 @@ pub fn build(rows: &[Arc<Pair>], archived: &Archived, f: &Filter) -> Review {
 
 /// 如果早一点撤单：看到得早于那个时刻的成交照样有，晚的避开。只算记下了成交时刻的已结算记录。
 fn cuts(rows: &[&Arc<Pair>]) -> Vec<Cut> {
-    let settled: Vec<(&&Arc<Pair>, Outcome)> = rows.iter().filter(|p| p.accounted && lead_of(p).is_some()).filter_map(|p| Some((p, result_of(p)?))).collect();
+    let settled: Vec<(&&Arc<Pair>, Outcome)> =
+        rows.iter().filter(|p| p.accounted && lead_of(p).is_some()).filter_map(|p| Some((p, result_of(p)?))).collect();
     CUTS.iter()
         .map(|s| {
             let mut c = Cut { seconds: *s, ..Default::default() };
@@ -517,7 +518,9 @@ pub fn purge_archive(c: &mut Connection, before: i64) -> Result<usize, String> {
             let mut q = c.prepare_cached(
                 "SELECT rowid, json_extract(body,'$.day'), json_extract(body,'$.key') FROM archive WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
             )?;
-            let read = |r: &rusqlite::Row| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, Option<String>>(2)?.unwrap_or_default()));
+            let read = |r: &rusqlite::Row| {
+                Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default(), r.get::<_, Option<String>>(2)?.unwrap_or_default()))
+            };
             let got = q.query_map((after, PURGE_STEP as i64), read)?.collect::<rusqlite::Result<_>>()?;
             got
         };
@@ -616,8 +619,8 @@ mod tests {
         ];
         let r = build(&rows, &Archived::from([(("2026-12-20".into(), "BTC-5M".into()), 7)]), &Filter::default());
         assert_eq!((r.total.records, r.total.windows, r.total.settled, r.total.wins, r.total.losses), (11, 4, 3, 2, 1));
-        // −4.90、+0.20、+5.10 − 1.96 = 3.14
-        assert!((r.total.pnl - (-4.9 + 0.2 + 3.14)).abs() < 1e-9);
+        // −4.90、+0.20、+5.10 − 1.96
+        assert!((r.total.pnl - (-4.9 + 0.2 + 5.1 - 1.96)).abs() < 1e-9);
         assert_eq!((r.total.one, r.total.one_won, r.total.both), (2, 1, 2));
         assert!((r.total.both_pnl - (0.2 + 0.08)).abs() < 1e-9, "{}", r.total.both_pnl);
         // 结算了 10 + 20 + 14 = 44 份，每份比 50¢ 便宜 1¢

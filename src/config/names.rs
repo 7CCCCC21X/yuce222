@@ -120,10 +120,23 @@ pub fn unknown(env: &Env) -> Vec<String> {
 /// 值写得看不懂的开关：按默认处理，但要说出来。
 pub fn odd_switches(env: &Env) -> Vec<String> {
     const SWITCHES: [&str; 11] = [
-        "WEB_ALLOW_PLAIN", "DRY_RUN", "LIVE_TRADING_ALLOWED", "LIVE_AUTO_REDEEM", "LIVE_REDEEM_ALL", "LIVE_NOTIFY", "LIVE_ORPHAN_CANCEL", "PREOPEN_RECONCILE",
-        "PREOPEN_SERIES_SCAN", "PREOPEN_KEEP_PLACED", "PREOPEN_PREDICT_PROTOCOL",
+        "WEB_ALLOW_PLAIN",
+        "DRY_RUN",
+        "LIVE_TRADING_ALLOWED",
+        "LIVE_AUTO_REDEEM",
+        "LIVE_REDEEM_ALL",
+        "LIVE_NOTIFY",
+        "LIVE_ORPHAN_CANCEL",
+        "PREOPEN_RECONCILE",
+        "PREOPEN_SERIES_SCAN",
+        "PREOPEN_KEEP_PLACED",
+        "PREOPEN_PREDICT_PROTOCOL",
     ];
-    SWITCHES.iter().filter(|n| !super::read::plain_switch(env, n)).map(|n| format!("{n}={}", crate::util::text::brief(env[*n].trim(), 24))).collect()
+    SWITCHES
+        .iter()
+        .filter(|n| !super::read::plain_switch(env, n))
+        .map(|n| format!("{n}={}", crate::util::text::brief(env[*n].trim(), 24)))
+        .collect()
 }
 
 /// 参数说明的正文（Markdown），由程序自己生成，保证和代码一致。
@@ -137,10 +150,31 @@ pub fn document() -> String {
          - 有变量读不通时进安全模式：不下新单，已挂的照样撤，控制台和提醒照常。\n\n\
          ## 一、只能在文件里写的\n\n| 变量 | 默认 | 说明 |\n|---|---|---|\n",
     );
-    const NEW: [&str; 24] = ["WEB_ALLOW_PLAIN",
-        "DRY_RUN", "LIVE_CONFIRM", "PREDICT_API_BASE", "PREOPEN_SERIES_SCAN", "LIVE_REDEEM_ALL", "WEB_BIND", "WEB_USER", "WEB_PASSWORD_HASH",
-        "WEB_VIEWER_PASSWORD_HASH", "WEB_SESSION_HOURS", "WEB_ALLOWED_HOSTS", "DATA_DIR", "PREOPEN_DRY_DB", "DB_SYNC", "BACKUP_DIR", "BACKUP_KEEP",
-        "LOG_DIR", "LOG_KEEP_DAYS", "SECRETS_DIR", "CORE_THREADS", "CANCEL_CPU", "CANCEL_SPIN_US", "HOLIDAYS_US",
+    const NEW: [&str; 24] = [
+        "WEB_ALLOW_PLAIN",
+        "DRY_RUN",
+        "LIVE_CONFIRM",
+        "PREDICT_API_BASE",
+        "PREOPEN_SERIES_SCAN",
+        "LIVE_REDEEM_ALL",
+        "WEB_BIND",
+        "WEB_USER",
+        "WEB_PASSWORD_HASH",
+        "WEB_VIEWER_PASSWORD_HASH",
+        "WEB_SESSION_HOURS",
+        "WEB_ALLOWED_HOSTS",
+        "DATA_DIR",
+        "PREOPEN_DRY_DB",
+        "DB_SYNC",
+        "BACKUP_DIR",
+        "BACKUP_KEEP",
+        "LOG_DIR",
+        "LOG_KEEP_DAYS",
+        "SECRETS_DIR",
+        "CORE_THREADS",
+        "CANCEL_CPU",
+        "CANCEL_SPIN_US",
+        "HOLIDAYS_US",
     ];
     for (name, default, hint) in FILE_ONLY {
         let star = if NEW.contains(name) || *name == "US_HALF_DAYS" { " ★" } else { "" };
@@ -166,7 +200,13 @@ pub fn document() -> String {
         for s in keys::all().iter().filter(|s| s.page == page && s.card.is_none()) {
             let v = keys::value_of(&base, &s.key);
             let star = if s.key == "PREOPEN_APP_OTHER_KEYS" { " ★" } else { "" };
-            out += &format!("| `{}`{star} | {} | {}。{} |\n", s.key, if v.is_empty() { "（空）".into() } else { format!("`{v}`") }, clean(&s.label), clean(&s.hint));
+            out += &format!(
+                "| `{}`{star} | {} | {}。{} |\n",
+                s.key,
+                if v.is_empty() { "（空）".into() } else { format!("`{v}`") },
+                clean(&s.label),
+                clean(&s.hint)
+            );
         }
     }
     out += "\n### 每张卡自己的\n\n先在 `PREOPEN_OWN_MARKETS` 里点亮这张卡，下面的才起作用（止损线除外）。`<卡>` 换成右边表里的名字。\n\n| 变量 | 默认 | 说明 |\n|---|---|---|\n";
@@ -174,7 +214,13 @@ pub fn document() -> String {
     for s in sample {
         let v = keys::value_of(&base, &s.key);
         let label = s.label.split('：').nth(1).unwrap_or(&s.label);
-        out += &format!("| `{}` | {} | {}。{} |\n", s.key.replace("_ETH5_", "_<卡>_"), if v.is_empty() { "（空）".into() } else { format!("`{v}`") }, clean(label), clean(&s.hint));
+        out += &format!(
+            "| `{}` | {} | {}。{} |\n",
+            s.key.replace("_ETH5_", "_<卡>_"),
+            if v.is_empty() { "（空）".into() } else { format!("`{v}`") },
+            clean(label),
+            clean(&s.hint)
+        );
     }
     out += "\n| 市场 | 设置里的短名 | 变量里的 `<卡>` |\n|---|---|---|\n";
     for id in crate::market::CardId::page_order() {
@@ -194,12 +240,23 @@ mod tests {
 
     #[test]
     fn misspelt_names_are_pointed_out() {
-        let env: Env = ["PREOPEN_MAX_DAILY_LOS_USD", "PREOPEN_BTC5_SHARES", "PREDICT_PRIVATE_KEY_FILE", "PREOPEN_EXCLUSIVE", "RULE_TAKER", "PATH", "LIVE_XYZZY_ABCDEF"]
-            .iter()
-            .map(|k| (k.to_string(), "1".to_string()))
-            .collect();
+        let env: Env = [
+            "PREOPEN_MAX_DAILY_LOS_USD",
+            "PREOPEN_BTC5_SHARES",
+            "PREDICT_PRIVATE_KEY_FILE",
+            "PREOPEN_EXCLUSIVE",
+            "RULE_TAKER",
+            "PATH",
+            "LIVE_XYZZY_ABCDEF",
+        ]
+        .iter()
+        .map(|k| (k.to_string(), "1".to_string()))
+        .collect();
         assert_eq!(unknown(&env), ["LIVE_XYZZY_ABCDEF", "PREOPEN_MAX_DAILY_LOS_USD（是不是 PREOPEN_MAX_DAILY_LOSS_USD？）"]);
-        let env: Env = [("LIVE_NOTIFY", "off # 不要"), ("DRY_RUN", "true"), ("LIVE_AUTO_REDEEM", "关")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let env: Env = [("LIVE_NOTIFY", "off # 不要"), ("DRY_RUN", "true"), ("LIVE_AUTO_REDEEM", "关")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         assert_eq!(odd_switches(&env), ["LIVE_NOTIFY=off # 不要"]);
         assert_eq!((distance("abc", "abc"), distance("abc", "abd"), distance("ab", "abcd")), (0, 1, 2));
     }

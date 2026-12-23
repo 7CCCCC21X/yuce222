@@ -70,7 +70,11 @@ pub fn verify(path: &Path) -> Result<i64, String> {
 /// 某个账本的全部备份，新的在前。
 pub fn list(dir: &Path, stem: &str) -> Vec<PathBuf> {
     // 名字后面接的是日期：`preopen-2026…`
-    let mine = |n: &str| n.strip_prefix(stem).and_then(|r| r.strip_prefix('-')).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.ends_with(".sqlite3"));
+    let mine = |n: &str| {
+        n.strip_prefix(stem)
+            .and_then(|r| r.strip_prefix('-'))
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.ends_with(".sqlite3"))
+    };
     let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()

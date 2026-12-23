@@ -186,10 +186,13 @@ fn proxy_for(host: &str, raw: &str, no: &str) -> Result<Option<Proxy>, String> {
     };
     let read = || {
         let (host, port) = address.rsplit_once(':')?;
-        Some(Proxy { host: host.to_string(), port: port.parse().ok()?, auth: auth.clone() }).filter(|p| !p.host.is_empty() && !p.host.contains('/'))
+        Some(Proxy { host: host.to_string(), port: port.parse().ok()?, auth: auth.clone() })
+            .filter(|p| !p.host.is_empty() && !p.host.contains('/'))
     };
     // 读不懂时不能悄悄直连，也不能拿错误的地址一直试
-    read().map(Some).ok_or_else(|| "环境变量 HTTPS_PROXY 要写成 http://主机:端口（不支持 https:// 和 socks5:// 开头的）；不用代理就去掉它".into())
+    read()
+        .map(Some)
+        .ok_or_else(|| "环境变量 HTTPS_PROXY 要写成 http://主机:端口（不支持 https:// 和 socks5:// 开头的）；不用代理就去掉它".into())
 }
 
 /// 套接字上的读写计量。

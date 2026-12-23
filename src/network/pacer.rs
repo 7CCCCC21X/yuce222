@@ -571,7 +571,11 @@ impl Budget {
         cell.fetch_max(until, Ordering::Relaxed);
         if matches!(group, Group::Place | Group::Cancel) {
             // 分钟窗口用完的等到重置；没用完的是碰到了每秒上限，或者对方没说：很快再试
-            let rest = if wait > 0 && self.trade.lock().left(now).is_none_or(|left| left <= 0) { wait * 1_000_000 + 20_000 } else { CANCEL_BACKOFF_US };
+            let rest = if wait > 0 && self.trade.lock().left(now).is_none_or(|left| left <= 0) {
+                wait * 1_000_000 + 20_000
+            } else {
+                CANCEL_BACKOFF_US
+            };
             self.cancel_until.fetch_max(now + rest.min(MINUTE_US), Ordering::Relaxed);
         }
         {

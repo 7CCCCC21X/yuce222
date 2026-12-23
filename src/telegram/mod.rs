@@ -72,7 +72,11 @@ impl Bot {
     /// 调用一个方法。出错时的说明里不带地址（地址里有令牌）。
     async fn call(&self, method: &str, body: Value, wait: u64) -> Result<Value, (u16, String, u64)> {
         let url = format!("{}/{method}", self.base);
-        let a = self.http.post_json(&url, body.to_string(), Duration::from_secs(wait)).await.map_err(|e| (0, clean(&brief(&e.text, 120)), 5))?;
+        let a = self
+            .http
+            .post_json(&url, body.to_string(), Duration::from_secs(wait))
+            .await
+            .map_err(|e| (0, clean(&brief(&e.text, 120)), 5))?;
         let v: Value = serde_json::from_slice(&a.body).unwrap_or(Value::Null);
         if v.get("ok").and_then(Value::as_bool) == Some(true) {
             return Ok(v.get("result").cloned().unwrap_or(Value::Null));
@@ -135,7 +139,11 @@ impl Bot {
         let first = words.next().unwrap_or("").split('@').next().unwrap_or("").to_lowercase();
         let rest: Vec<String> = words.map(str::to_string).collect();
         // 原来的写法 /preopen pause 也认
-        let (cmd, args) = if first == "/preopen" && !rest.is_empty() { (format!("/{}", rest[0].to_lowercase()), rest[1..].to_vec()) } else { (first, rest) };
+        let (cmd, args) = if first == "/preopen" && !rest.is_empty() {
+            (format!("/{}", rest[0].to_lowercase()), rest[1..].to_vec())
+        } else {
+            (first, rest)
+        };
         let eng = &self.control.eng;
         let resting = || eng.lock().book.resting(eng.now());
         let ask = |text: String, act: Act| Reply { text, ask: Some(act) };
@@ -153,12 +161,18 @@ impl Bot {
             "/missing" | "/probe" | "没挂" => self.missing().into(),
             "/pause" | "暂停" => ask(format!("暂停预挂：马上撤掉 {} 张挂单，之后不挂新的，直到恢复。确认？", resting()), Act::Pause),
             "/resume" | "恢复" => ask(format!("恢复预挂。现在：{}。确认？", view::mode(eng).word), Act::Resume),
-            "/stop" | "/emergency" | "紧急停止" => ask(format!("紧急停止：马上撤掉 {} 张挂单并停止新挂。确认？", resting()), Act::Emergency),
+            "/stop" | "/emergency" | "紧急停止" => {
+                ask(format!("紧急停止：马上撤掉 {} 张挂单并停止新挂。确认？", resting()), Act::Emergency)
+            }
             "/cancel" | "撤单" => match args.first().map(|a| a.to_uppercase()) {
                 None => ask(format!("撤掉全部 {} 张挂单（没有暂停的话随后会重新挂）。确认？", resting()), Act::Cancel(Pick::All)),
-                Some(k) if k == "ALL" => ask(format!("撤掉全部 {} 张挂单（没有暂停的话随后会重新挂）。确认？", resting()), Act::Cancel(Pick::All)),
+                Some(k) if k == "ALL" => {
+                    ask(format!("撤掉全部 {} 张挂单（没有暂停的话随后会重新挂）。确认？", resting()), Act::Cancel(Pick::All))
+                }
                 Some(k) => match CardId::of_key(&k).or_else(|| CardId::of_name(&args[0].to_lowercase())) {
-                    Some(c) => ask(format!("撤掉 {} 的全部挂单。确认？", c.get().tally_name()), Act::Cancel(Pick::Card(c.get().key.into()))),
+                    Some(c) => {
+                        ask(format!("撤掉 {} 的全部挂单。确认？", c.get().tally_name()), Act::Cancel(Pick::Card(c.get().key.into())))
+                    }
                     None => format!("不认识的卡：{}。写法如 BTC-5M、btc5", args[0]).into(),
                 },
             },
@@ -167,7 +181,9 @@ impl Bot {
             "/off" => self.set("PREOPEN_15M", "off"),
             "/weekend" => match args.first().map(|a| a.to_lowercase()).as_deref() {
                 Some(v @ ("on" | "btc" | "off")) => self.set("PREOPEN_WEEKEND", v),
-                Some("cards") if args.len() > 1 => self.set("PREOPEN_WEEKEND_MARKETS", &args[1..].join(",").to_lowercase().replace('，', ",")),
+                Some("cards") if args.len() > 1 => {
+                    self.set("PREOPEN_WEEKEND_MARKETS", &args[1..].join(",").to_lowercase().replace('，', ","))
+                }
                 _ => "用法：/weekend on（照挂）｜btc（只挂 BTC）｜off（不挂）｜cards btc,btc5".to_string().into(),
             },
             _ => format!("不认识的命令。\n{HELP}").into(),
@@ -215,7 +231,15 @@ impl Bot {
         let today = beijing_day(now);
         let (open, reserved, pnl, balance, usable, next, windows) = {
             let st = eng.lock();
-            (st.book.open_usd(), st.book.reserved(), st.book.day_pnl(&today), st.gate.snap.balance, st.gate.usable(), st.book.next_cancel(), st.book.active_count())
+            (
+                st.book.open_usd(),
+                st.book.reserved(),
+                st.book.day_pnl(&today),
+                st.gate.snap.balance,
+                st.gate.usable(),
+                st.book.next_cancel(),
+                st.book.active_count(),
+            )
         };
         let kind = match m.kind {
             "dry" => "模拟运行",
@@ -224,8 +248,24 @@ impl Bot {
         };
         let missing = view::unplaced(eng);
         let latest = eng.latest.lock().clone();
-        let mut out = format!("{} {}（{kind}）{}\n", if m.level == "ok" { "🟢" } else if m.level == "hold" { "🟡" } else { "🔴" }, m.word, if m.why.is_empty() { String::new() } else { format!("\n{}", m.why) });
-        out += &format!("余额 ${balance}（可用 ${usable}）\n挂着 {} 张、{windows} 档，${}；已预留 ${reserved}\n今日已结算 {}", open.0, open.1, usd_signed(pnl));
+        let mut out = format!(
+            "{} {}（{kind}）{}\n",
+            if m.level == "ok" {
+                "🟢"
+            } else if m.level == "hold" {
+                "🟡"
+            } else {
+                "🔴"
+            },
+            m.word,
+            if m.why.is_empty() { String::new() } else { format!("\n{}", m.why) }
+        );
+        out += &format!(
+            "余额 ${balance}（可用 ${usable}）\n挂着 {} 张、{windows} 档，${}；已预留 ${reserved}\n今日已结算 {}",
+            open.0,
+            open.1,
+            usd_signed(pnl)
+        );
         if let Some(t) = next {
             out += &format!("\n下一次撤单 {}", hms(t));
         }
@@ -278,7 +318,17 @@ impl Bot {
         let list = rows
             .iter()
             .map(|p| {
-                let legs = p.legs().map(|(s, l)| format!("{}{}", s.word(), if l.filled.is_zero() { l.state.word().to_string() } else { format!("成交 {}", l.filled) })).collect::<Vec<_>>().join("、");
+                let legs = p
+                    .legs()
+                    .map(|(s, l)| {
+                        format!(
+                            "{}{}",
+                            s.word(),
+                            if l.filled.is_zero() { l.state.word().to_string() } else { format!("成交 {}", l.filled) }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("、");
                 format!("{} 第 {} 档 {}¢×{}：{legs}，{}后撤", p.name, p.level_no(), p.price, p.shares, span((p.cancel_ms - now) / 1000))
             })
             .collect::<Vec<_>>()
@@ -295,11 +345,24 @@ impl Bot {
             .take(15)
             .map(|r| {
                 let f = |s: &str| r[s]["filled"].as_str().unwrap_or("0").to_string();
-                let end = r["pnl"].as_str().map_or("等结算".to_string(), |p| format!("{} {}", r["result"].as_str().unwrap_or(""), signed_text(p)));
-                format!("{} 第 {} 档 {}¢：涨 {} 跌 {}，{end}", r["name"].as_str().unwrap_or(""), r["level"], r["price"].as_str().unwrap_or(""), f("up"), f("down"))
+                let end = r["pnl"]
+                    .as_str()
+                    .map_or("等结算".to_string(), |p| format!("{} {}", r["result"].as_str().unwrap_or(""), signed_text(p)));
+                format!(
+                    "{} 第 {} 档 {}¢：涨 {} 跌 {}，{end}",
+                    r["name"].as_str().unwrap_or(""),
+                    r["level"],
+                    r["price"].as_str().unwrap_or(""),
+                    f("up"),
+                    f("down")
+                )
             })
             .collect();
-        if rows.is_empty() { "还没有成交。".into() } else { format!("最近成交：\n{}", rows.join("\n")) }
+        if rows.is_empty() {
+            "还没有成交。".into()
+        } else {
+            format!("最近成交：\n{}", rows.join("\n"))
+        }
     }
 
     async fn pnl(&self) -> String {
@@ -311,11 +374,22 @@ impl Bot {
             Err(e) => return format!("历史记录没读出来：{e}"),
         };
         let sum = |first: String, last: String| review::build(&rows, &Archived::new(), &Filter { first, last, ..Default::default() }).total;
-        let line = |name: &str, l: review::Line| format!("{name}：{}（{} 场成交，赢 {} 输 {}，返佣预估 ${:.2}）", dollars(l.pnl), l.filled_windows, l.wins, l.losses, l.rebate);
+        let line = |name: &str, l: review::Line| {
+            format!("{name}：{}（{} 场成交，赢 {} 输 {}，返佣预估 ${:.2}）", dollars(l.pnl), l.filled_windows, l.wins, l.losses, l.rebate)
+        };
         let cards = eng.lock().book.day_pnl_by_card(&day(0));
-        let mut out = [line("今天", sum(day(0), day(0))), line("昨天", sum(day(1), day(1))), line("近 7 天", sum(day(6), day(0))), line("近 30 天", sum(day(29), day(0)))].join("\n");
+        let mut out = [
+            line("今天", sum(day(0), day(0))),
+            line("昨天", sum(day(1), day(1))),
+            line("近 7 天", sum(day(6), day(0))),
+            line("近 30 天", sum(day(29), day(0))),
+        ]
+        .join("\n");
         if !cards.is_empty() {
-            out += &format!("\n今天各市场（按结算时间）：{}", cards.iter().map(|(k, v)| format!("{} {}", view::card_name(k), usd_signed(*v))).collect::<Vec<_>>().join("，"));
+            out += &format!(
+                "\n今天各市场（按结算时间）：{}",
+                cards.iter().map(|(k, v)| format!("{} {}", view::card_name(k), usd_signed(*v))).collect::<Vec<_>>().join("，")
+            );
         }
         out
     }
@@ -346,15 +420,29 @@ impl Bot {
 
     fn latency(&self) -> String {
         let m = &self.control.eng.metrics;
-        [Stage::Publish, Stage::LocalPlace, Stage::Sign, Stage::Persist, Stage::PlaceAnswer, Stage::SeenToPlaced, Stage::CancelTimer, Stage::CancelDrift, Stage::CancelAnswer]
-            .iter()
-            .map(|s| {
-                let x = m.summary(*s);
-                if x.count == 0 { format!("{}：还没有样本", s.label()) } else { format!("{}：中位 {:.2}，P99 {:.2}，最大 {:.2} 毫秒（{} 次）", s.label(), x.p50, x.p99, x.max, x.count) }
-            })
-            .chain(std::iter::once(Count::ALL.map(|c| format!("{} {}", c.label(), m.counted(c))).join("，")))
-            .collect::<Vec<_>>()
-            .join("\n")
+        [
+            Stage::Publish,
+            Stage::LocalPlace,
+            Stage::Sign,
+            Stage::Persist,
+            Stage::PlaceAnswer,
+            Stage::SeenToPlaced,
+            Stage::CancelTimer,
+            Stage::CancelDrift,
+            Stage::CancelAnswer,
+        ]
+        .iter()
+        .map(|s| {
+            let x = m.summary(*s);
+            if x.count == 0 {
+                format!("{}：还没有样本", s.label())
+            } else {
+                format!("{}：中位 {:.2}，P99 {:.2}，最大 {:.2} 毫秒（{} 次）", s.label(), x.p50, x.p99, x.max, x.count)
+            }
+        })
+        .chain(std::iter::once(Count::ALL.map(|c| format!("{} {}", c.label(), m.counted(c))).join("，")))
+        .collect::<Vec<_>>()
+        .join("\n")
     }
 
     fn limits(&self) -> String {
@@ -373,7 +461,8 @@ impl Bot {
 
     fn queue(&self) -> String {
         let eng = &self.control.eng;
-        let mut rows: Vec<_> = eng.lock().book.iter().filter(|(_, p)| p.fresh && p.level == 0 && p.queue.is_some()).map(|x| x.1.clone()).collect();
+        let mut rows: Vec<_> =
+            eng.lock().book.iter().filter(|(_, p)| p.fresh && p.level == 0 && p.queue.is_some()).map(|x| x.1.clone()).collect();
         rows.sort_by_key(|p| std::cmp::Reverse(p.start_ms));
         if rows.is_empty() {
             return "还没有读到新场次的排队位置。".into();
@@ -462,7 +551,11 @@ impl Bot {
             offset = v.as_array().and_then(|a| a.last()).and_then(|u| u.get("update_id")).and_then(Value::as_i64).map_or(0, |n| n + 1);
         }
         while !eng.stopping() {
-            let ask = self.call("getUpdates", json!({"offset": offset, "timeout": POLL_S, "allowed_updates": ["message", "callback_query"]}), POLL_S + 10);
+            let ask = self.call(
+                "getUpdates",
+                json!({"offset": offset, "timeout": POLL_S, "allowed_updates": ["message", "callback_query"]}),
+                POLL_S + 10,
+            );
             let got = tokio::select! {
                 r = ask => r,
                 _ = eng.stopped() => return,
@@ -527,7 +620,11 @@ impl Bot {
 }
 
 fn dollars(x: f64) -> String {
-    if x < 0.0 { format!("-${:.2}", -x) } else { format!("+${x:.2}") }
+    if x < 0.0 {
+        format!("-${:.2}", -x)
+    } else {
+        format!("+${x:.2}")
+    }
 }
 
 fn signed_text(x: &str) -> String {

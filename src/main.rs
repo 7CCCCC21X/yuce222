@@ -47,7 +47,11 @@ fn logging(env: &Env, ring: Arc<LogRing>) -> Vec<tracing_appender::non_blocking:
     let mut guards = vec![guard];
     let file = env.get("LOG_DIR").filter(|d| !d.trim().is_empty()).and_then(|dir| {
         let keep = env.get("LOG_KEEP_DAYS").and_then(|k| k.parse().ok()).unwrap_or(14);
-        let roll = tracing_appender::rolling::Builder::new().rotation(tracing_appender::rolling::Rotation::DAILY).filename_prefix("preopen").filename_suffix("log").max_log_files(keep);
+        let roll = tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("preopen")
+            .filename_suffix("log")
+            .max_log_files(keep);
         match roll.build(dir) {
             Ok(a) => {
                 let (w, g) = tracing_appender::non_blocking(Masked(a));
@@ -96,7 +100,10 @@ fn run(env: Env) -> Result<(), String> {
         let saved = app.web_sessions.take();
         let web = Web::new(app.control.clone(), ring, saved.as_ref());
         let at = side.block_on(serve(web, bind))?;
-        tracing::info!("控制台：http://{at}{}", if first.web.password_hash.is_empty() { "（还没设口令，登录不了：先运行 hash-password）" } else { "" });
+        tracing::info!(
+            "控制台：http://{at}{}",
+            if first.web.password_hash.is_empty() { "（还没设口令，登录不了：先运行 hash-password）" } else { "" }
+        );
     }
     if let Some(inbox) = app.inbox.take() {
         if !c.secrets.telegram_token.is_empty() && c.admin_id != 0 {
@@ -110,7 +117,9 @@ fn run(env: Env) -> Result<(), String> {
     notify_ready();
     let why = side.block_on(async {
         use tokio::signal::unix::{signal, SignalKind};
-        let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return "收不到信号" };
+        let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
+            return "收不到信号";
+        };
         let mut beat = tokio::time::interval(std::time::Duration::from_secs(10));
         loop {
             tokio::select! {

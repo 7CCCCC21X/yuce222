@@ -212,7 +212,7 @@ impl Cents {
     /// 只接受 1～99 的整分价（`0.49`、`.5`、`0.490`）。
     pub fn parse(text: &str) -> Option<Cents> {
         let wei = parse_decimal_wei(text)?;
-        (wei > 0 && wei % CENT_WEI == 0 && wei < WEI).then(|| Cents((wei / CENT_WEI) as u8))
+        (wei > 0 && wei % CENT_WEI == 0 && wei < WEI).then_some(Cents((wei / CENT_WEI) as u8))
     }
 }
 impl fmt::Debug for Cents {
@@ -289,7 +289,7 @@ pub fn parse_wei_int(text: &str) -> Option<u128> {
     }
     // 形如 1e19 或 10.0：只接受整数值
     let scaled = parse_decimal_wei(t)?;
-    (scaled >= 0 && scaled % WEI == 0).then(|| (scaled / WEI) as u128)
+    (scaled >= 0 && scaled % WEI == 0).then_some((scaled / WEI) as u128)
 }
 
 fn wei_to_f64_lossy(wei: i128) -> f64 {

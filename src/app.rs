@@ -20,8 +20,8 @@ use crate::recovery::{adopt, restore};
 use crate::risk::halt::Quotes;
 use crate::signing::order::amounts;
 use crate::signing::Wallet;
-use crate::storage::lock::{lock_path, InstanceLock};
 use crate::storage::backup::stem_of;
+use crate::storage::lock::{lock_path, InstanceLock};
 use crate::storage::{Loaded, Store};
 use crate::util::clock::Clock;
 
@@ -90,7 +90,13 @@ impl App {
         crate::market::cards::use_testnet_links(config.identity.chain_id == 97);
         let threads = |name: &str, n: usize| {
             // 算口令、复盘这些重活最多同时四件：再多就是有人在捣乱
-            tokio::runtime::Builder::new_multi_thread().worker_threads(n).max_blocking_threads(4).thread_name(name).enable_all().build().map_err(|e| e.to_string())
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(n)
+                .max_blocking_threads(4)
+                .thread_name(name)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
         };
         // 0 = 按核数：至少两个（扫描在解析应答时下单不用等它），再多也用不上
         let auto = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4);
@@ -273,7 +279,11 @@ fn owner(l: &Loaded, dry: bool, maker: &str, chain: u64) -> Result<Option<Value>
     let text = |k: &str| old.get(k).and_then(Value::as_str).unwrap_or("");
     let was_dry = old.get("dry").and_then(Value::as_bool) == Some(true);
     if was_dry != dry {
-        return Err(format!("这份账本是{}写的，现在是{}，不能混用：检查 PREOPEN_DB / PREOPEN_DRY_DB，或恢复备份时是不是拿错了", mode(was_dry), mode(dry)));
+        return Err(format!(
+            "这份账本是{}写的，现在是{}，不能混用：检查 PREOPEN_DB / PREOPEN_DRY_DB，或恢复备份时是不是拿错了",
+            mode(was_dry),
+            mode(dry)
+        ));
     }
     if dry || text("maker").eq_ignore_ascii_case(maker) && old.get("chain").and_then(Value::as_u64) == Some(chain) {
         return Ok(None);

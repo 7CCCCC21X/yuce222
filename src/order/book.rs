@@ -40,7 +40,11 @@ struct Row {
 }
 
 fn id_mark(v2: bool, id: &str) -> Arc<str> {
-    if v2 { format!("2:{id}").into() } else { id.into() }
+    if v2 {
+        format!("2:{id}").into()
+    } else {
+        id.into()
+    }
 }
 
 /// 一条记录里确认挂着的：（张数, 本金）。

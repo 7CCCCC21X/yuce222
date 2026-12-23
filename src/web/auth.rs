@@ -246,7 +246,9 @@ impl Sessions {
             .live
             .lock()
             .iter()
-            .map(|(k, s)| json!({"id": k, "user": s.user, "admin": s.role == Role::Admin, "csrf": s.csrf, "until": s.until, "pass": s.pass}))
+            .map(
+                |(k, s)| json!({"id": k, "user": s.user, "admin": s.role == Role::Admin, "csrf": s.csrf, "until": s.until, "pass": s.pass}),
+            )
             .collect();
         json!({"live": rows, "devices": &*self.devices.lock()})
     }
@@ -262,7 +264,10 @@ impl Sessions {
                 if r.get("admin").and_then(Value::as_bool) == Some(true) { (Role::Admin, admin_hash) } else { (Role::Viewer, viewer_hash) };
             let same = !hash.is_empty() && text("pass") == fingerprint(hash) && text("user") == user;
             if until > now && text("id").len() == 64 && same {
-                live.insert(text("id"), Session { id: text("id"), user: text("user"), role, csrf: text("csrf"), until, pass: text("pass") });
+                live.insert(
+                    text("id"),
+                    Session { id: text("id"), user: text("user"), role, csrf: text("csrf"), until, pass: text("pass") },
+                );
             }
         }
         let known = v.get("devices").and_then(Value::as_object).into_iter().flatten();

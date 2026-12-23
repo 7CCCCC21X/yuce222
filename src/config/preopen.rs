@@ -462,15 +462,14 @@ impl PreopenSettings {
         };
         let mut only = (weekend_mode == WeekendMode::Btc).then(|| CardId::all().filter(|c| c.get().coin == "BTC").collect::<CardSet>());
         let picked = names(env.get("PREOPEN_WEEKEND_MARKETS").map_or("all", String::as_str));
-        let weekend_pick =
-            if picked.is_empty() || picked.iter().any(|w| w == "all") {
-                None
-            } else {
-                Some(cards_of(&picked).ok_or_else(|| {
-                    let what = fault(unknown(&picked).into_iter().collect());
-                    format!("{what}PREOPEN_WEEKEND_MARKETS（周末挂哪几张卡）只能是 {}（逗号分隔）、all 或 none", sorted_shorts())
-                })?)
-            };
+        let weekend_pick = if picked.is_empty() || picked.iter().any(|w| w == "all") {
+            None
+        } else {
+            Some(cards_of(&picked).ok_or_else(|| {
+                let what = fault(unknown(&picked).into_iter().collect());
+                format!("{what}PREOPEN_WEEKEND_MARKETS（周末挂哪几张卡）只能是 {}（逗号分隔）、all 或 none", sorted_shorts())
+            })?)
+        };
         if let Some(pick) = weekend_pick {
             only = Some(only.map_or(pick, |o| o.intersect(pick)));
         }

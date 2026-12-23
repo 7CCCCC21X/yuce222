@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::config::{Config, LiveMode, US_SESSIONS};
 use crate::engine::Engine;
 use crate::market::cards::{Group, CARDS};
-use crate::market::rules::{weekend_words, on_weekend};
+use crate::market::rules::{on_weekend, weekend_words};
 use crate::market::CardId;
 use crate::metrics::{Count, Stage};
 use crate::order::book::{open_part, traded_part};
@@ -100,7 +100,14 @@ pub fn unplaced(eng: &Engine) -> Vec<Unplaced> {
             }
             let slug = card.get().slug_of(*start);
             let mut add = |levels: usize, why: String| {
-                out.push(Unplaced { window: slug.clone(), name: card.get().window_name(*start), card: card.get().key.into(), start: *start, levels, why })
+                out.push(Unplaced {
+                    window: slug.clone(),
+                    name: card.get().window_name(*start),
+                    card: card.get().key.into(),
+                    start: *start,
+                    levels,
+                    why,
+                })
             };
             if st.gate.card_stopped(*card, *start) {
                 add(s.levels_for(*card).len(), eng.judge(&st, &live, |j| j.card_stop_text(*card)));
@@ -217,7 +224,9 @@ pub fn markets(eng: &Engine) -> Value {
     let c = &live.config;
     let today = beijing_day(now);
     let (mut active, mut pnl): (HashMap<&str, (usize, usize, Option<i64>)>, BTreeMap<String, Usd>) = Default::default();
-    for (key, open, start) in eng.pick_working(|_, _, p| (p.phase == Phase::Active).then(|| (p.card.map_or("", |c| c.get().key), open_part(p).0, p.start_ms))) {
+    for (key, open, start) in
+        eng.pick_working(|_, _, p| (p.phase == Phase::Active).then(|| (p.card.map_or("", |c| c.get().key), open_part(p).0, p.start_ms)))
+    {
         let e = active.entry(key).or_default();
         *e = (e.0 + 1, e.1 + open, Some(e.2.map_or(start, |x: i64| x.min(start))));
     }
@@ -272,7 +281,13 @@ pub fn orders(eng: &Engine, view: &str, card: &str, find: &str, page: usize) -> 
         "closing" => eng.pick_working(|_, _, p| (p.phase != Phase::Active).then(|| p.clone())),
         _ => eng.pick_working(|_, _, p| (p.phase == Phase::Active).then(|| p.clone())),
     };
-    rows.retain(|p| (card.is_empty() || p.key == card) && (find.is_empty() || p.name.contains(find) || p.slug.contains(find) || p.legs().any(|(_, l)| l.id == find || *l.hash == *find)));
+    rows.retain(|p| {
+        (card.is_empty() || p.key == card)
+            && (find.is_empty()
+                || p.name.contains(find)
+                || p.slug.contains(find)
+                || p.legs().any(|(_, l)| l.id == find || *l.hash == *find))
+    });
     let fill_at = |p: &Pair| p.legs().map(|(_, l)| l.fills_seen.last().map_or(l.fill_ms, |x| x.0)).max().unwrap_or(0);
     match view {
         "filled" => rows.sort_by_key(|p| std::cmp::Reverse(fill_at(p))),
@@ -304,7 +319,9 @@ pub fn risk(eng: &Engine) -> Value {
                    "stopped": st.gate.cards.get(key).filter(|t| t.day == today).map(|t| t.at), "hold": st.gate.holds.get(&id)})
         })
         .collect();
-    let trip = |t: &Option<crate::risk::Trip>| t.as_ref().filter(|t| t.day == today).map(|t| json!({"at": t.at, "line": t.line.to_string(), "pnl": t.pnl.to_string()}));
+    let trip = |t: &Option<crate::risk::Trip>| {
+        t.as_ref().filter(|t| t.day == today).map(|t| json!({"at": t.at, "line": t.line.to_string(), "pnl": t.pnl.to_string()}))
+    };
     json!({
         "pnl": pnl.to_string(), "line": c.preopen_max_daily_loss.to_string(), "loss": trip(&st.gate.loss), "cap": c.max_daily_loss.to_string(), "kill": trip(&st.gate.kill),
         "paused": st.gate.paused.as_ref().map(|p| p.to_json()), "reserved": st.book.reserved().to_string(), "limit": c.preopen.max_open.to_string(),
@@ -347,43 +364,116 @@ pub fn health(eng: &Engine, system: &super::system::System) -> Value {
         (st.gate.snap.clone(), st.gate.not_ready.clone(), st.gate.handover.clone())
     };
     let mut items: Vec<Value> = vec![];
-    let mut add = |name: &str, ok: bool, warn: bool, text: String| items.push(json!({"name": name, "state": if ok { "ok" } else if warn { "warn" } else { "bad" }, "text": text}));
-    add("配置", live.config.safe.is_empty(), false, if live.config.safe.is_empty() { "全部变量读通".into() } else { live.config.safe.clone() });
-    add("账户", not_ready.is_empty(), false, if not_ready.is_empty() { format!("{} {}", eng.wallet.kind(), eng.wallet.maker_text()) } else { not_ready });
+    let mut add = |name: &str, ok: bool, warn: bool, text: String| {
+        items.push(json!({"name": name, "state": if ok { "ok" } else if warn { "warn" } else { "bad" }, "text": text}))
+    };
+    add(
+        "配置",
+        live.config.safe.is_empty(),
+        false,
+        if live.config.safe.is_empty() { "全部变量读通".into() } else { live.config.safe.clone() },
+    );
+    add(
+        "账户",
+        not_ready.is_empty(),
+        false,
+        if not_ready.is_empty() { format!("{} {}", eng.wallet.kind(), eng.wallet.maker_text()) } else { not_ready },
+    );
     let fresh = snap.at > 0 && now - snap.at <= snap.stale_ms();
-    let age = if snap.at > 0 { format!("{} 秒前读到，{} 张挂单，{} 页", (now - snap.at) / 1000, snap.orders, snap.pages) } else { "还没读到".into() };
+    let age = if snap.at > 0 {
+        format!("{} 秒前读到，{} 张挂单，{} 页", (now - snap.at) / 1000, snap.orders, snap.pages)
+    } else {
+        "还没读到".into()
+    };
     add("账户快照", fresh, snap.at > 0, if snap.failed.is_empty() { age } else { snap.failed });
     let failing = eng.store.failing();
-    add("账本", failing.is_none(), false, failing.map_or_else(|| format!("{}，待写 {} 条，已提交 {} 次", eng.store.path().display(), eng.store.backlog(), eng.store.commits()), |(ms, e)| format!("{} 秒写不进：{e}", ms / 1000)));
+    add(
+        "账本",
+        failing.is_none(),
+        false,
+        failing.map_or_else(
+            || format!("{}，待写 {} 条，已提交 {} 次", eng.store.path().display(), eng.store.backlog(), eng.store.commits()),
+            |(ms, e)| format!("{} 秒写不进：{e}", ms / 1000),
+        ),
+    );
     let scanned = eng.disc.scanned_at();
     let quiet = eng.blocked().is_some();
-    add("市场扫描", quiet || scanned > 0 && now - scanned < 120_000, true, if scanned > 0 { format!("{} 秒前；{}", (now - scanned) / 1000, eng.disc.status(now).note) } else { "还没扫过".into() });
+    add(
+        "市场扫描",
+        quiet || scanned > 0 && now - scanned < 120_000,
+        true,
+        if scanned > 0 { format!("{} 秒前；{}", (now - scanned) / 1000, eng.disc.status(now).note) } else { "还没扫过".into() },
+    );
     for l in eng.api.lane_status() {
         let ok = l.warm > 0 || eng.api.is_dry() && l.name != "扫描";
-        add(&format!("{}连接", l.name), ok, true, format!("现成 {} / {}，新建 {} 次、失败 {} 次、临时建连 {} 次{}", l.warm, l.want, l.opened, l.failed, l.cold, if l.last_error.is_empty() { String::new() } else { format!("；{}", l.last_error) }));
+        add(
+            &format!("{}连接", l.name),
+            ok,
+            true,
+            format!(
+                "现成 {} / {}，新建 {} 次、失败 {} 次、临时建连 {} 次{}",
+                l.warm,
+                l.want,
+                l.opened,
+                l.failed,
+                l.cold,
+                if l.last_error.is_empty() { String::new() } else { format!("；{}", l.last_error) }
+            ),
+        );
     }
     let skew = eng.clock.server_offset_ms();
     let far = skew.is_some_and(|(a, b)| a > 1_500 || b < -1_500);
-    add("时间", !far && eng.clock.steps() == 0 && eng.clock.bias_ms() == 0, true, skew.map_or("还没和 Predict 对过时间".into(), |(a, b)| {
-        let bias = match eng.clock.bias_ms() {
-            0 => String::new(),
-            ms => format!("；本机慢了，已把时刻往前拨 {ms} 毫秒，请检查服务器的时间同步"),
-        };
-        format!("Predict 服务器比本机快 {a}～{b} 毫秒；本次运行系统时间跳变 {} 次{bias}", eng.clock.steps())
-    }));
-    add("磁盘", system.disk_free_gb > 1.0, system.disk_free_gb > 0.2, format!("剩余 {:.1} GB（已用 {:.0}%）", system.disk_free_gb, system.disk_used));
-    add("内存", system.host_memory_used < 90.0, true, format!("本程序 {:.0} MB，整机已用 {:.0}%", system.memory_mb, system.host_memory_used));
+    add(
+        "时间",
+        !far && eng.clock.steps() == 0 && eng.clock.bias_ms() == 0,
+        true,
+        skew.map_or("还没和 Predict 对过时间".into(), |(a, b)| {
+            let bias = match eng.clock.bias_ms() {
+                0 => String::new(),
+                ms => format!("；本机慢了，已把时刻往前拨 {ms} 毫秒，请检查服务器的时间同步"),
+            };
+            format!("Predict 服务器比本机快 {a}～{b} 毫秒；本次运行系统时间跳变 {} 次{bias}", eng.clock.steps())
+        }),
+    );
+    add(
+        "磁盘",
+        system.disk_free_gb > 1.0,
+        system.disk_free_gb > 0.2,
+        format!("剩余 {:.1} GB（已用 {:.0}%）", system.disk_free_gb, system.disk_used),
+    );
+    add(
+        "内存",
+        system.host_memory_used < 90.0,
+        true,
+        format!("本程序 {:.0} MB，整机已用 {:.0}%", system.memory_mb, system.host_memory_used),
+    );
     add("内部任务", eng.panics() == 0, true, format!("{} 个在运行，崩溃重启过 {} 次", eng.tasks_running(), eng.panics()));
     add("交接", handover.is_empty(), true, if handover.is_empty() { "账户上没有别的预挂程序的单".into() } else { handover });
     let recon = eng.recon.status();
     let words = if recon.at == 0 {
-        if live.config.reconcile { "还没对过（启动 5 分钟后第一次）".into() } else { "关着".to_string() }
+        if live.config.reconcile {
+            "还没对过（启动 5 分钟后第一次）".into()
+        } else {
+            "关着".to_string()
+        }
     } else {
-        format!("{} 秒前；近 24 小时对了 {} 场 {} 张单，{} 处对不上{}", (now - recon.at) / 1000, recon.windows_day, recon.orders_day, recon.found.len(), if recon.error.is_empty() { String::new() } else { format!("；{}", recon.error) })
+        format!(
+            "{} 秒前；近 24 小时对了 {} 场 {} 张单，{} 处对不上{}",
+            (now - recon.at) / 1000,
+            recon.windows_day,
+            recon.orders_day,
+            recon.found.len(),
+            if recon.error.is_empty() { String::new() } else { format!("；{}", recon.error) }
+        )
     };
     add("对账", recon.found.is_empty() && recon.error.is_empty(), true, words);
     let backups = crate::storage::backup::list(&live.config.backup_dir, &crate::storage::backup::stem_of(eng.store.path()));
     let last = backups.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-    add("备份", last.is_some(), true, last.map_or("还没有备份（启动后每 6 小时一次）".into(), |n| format!("共 {} 份，最近 {n}", backups.len())));
+    add(
+        "备份",
+        last.is_some(),
+        true,
+        last.map_or("还没有备份（启动后每 6 小时一次）".into(), |n| format!("共 {} 份，最近 {n}", backups.len())),
+    );
     json!({"items": items, "system": system, "recon": recon, "redeem": eng.redeem.summary(), "gas": eng.redeem.gas_day(now).1.to_string(), "version": VERSION, "started": eng.started_ms})
 }

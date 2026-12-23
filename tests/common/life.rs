@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use preopen::cancel::ON_TIME;
 use preopen::order::pair::{LegState, Pair, Side};
 
 use super::rig::Rig;
@@ -48,7 +49,8 @@ impl Life {
         let now = sim.clock.now_ms();
         {
             let mut st = sim.st.lock();
-            let ends: Vec<(u64, i64, i64)> = st.markets.values().filter(|m| m.winner.is_none()).map(|m| (m.id, m.start, m.card.get().end_of(m.start))).collect();
+            let ends: Vec<(u64, i64, i64)> =
+                st.markets.values().filter(|m| m.winner.is_none()).map(|m| (m.id, m.start, m.card.get().end_of(m.start))).collect();
             for (id, _, end) in &ends {
                 // 结束后 20 秒～2 分钟出结果
                 if now > end + 20_000 && (self.dice.chance(100) || now > end + 120_000) {
@@ -106,6 +108,11 @@ pub struct Audit {
 }
 
 pub fn audit(r: &Rig) -> Audit {
+    audit_calm(r, 0)
+}
+
+/// `calm`：到这个时刻为止没有人暂停、停止过，撤单只会是按计划的，所以还要查有没有提前撤的。
+pub fn audit_calm(r: &Rig, calm: i64) -> Audit {
     let now = r.clock.now_ms();
     let mut out = Audit { orders: 0, filled: 0, settled: 0, pnl: 0.0, late: vec![], expired: 0, wrong: vec![] };
     if let Err(e) = r.eng().lock().book.audit() {
@@ -114,7 +121,7 @@ pub fn audit(r: &Rig) -> Audit {
     let rows: Vec<Pair> = {
         let live = r.pairs();
         let old = r.block(r.eng().store.read(|c| {
-            let mut q = c.prepare("SELECT slug, body FROM archive")?;
+            let mut q = c.prepare("SELECT slug, body FROM archive UNION ALL SELECT slug, body FROM history")?;
             let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             Ok(rows.filter_map(Result::ok).filter_map(|(s, b)| Pair::from_json(&s, &b).ok()).collect::<Vec<_>>())
         }));
@@ -149,6 +156,10 @@ pub fn audit(r: &Rig) -> Audit {
         if o.removed_ms > 0 && o.removed_ms >= p.cancel_ms {
             out.late.push(o.removed_ms - p.cancel_ms);
         }
+        // 按计划撤的，一毫秒也不许早（模拟时钟取整差一毫秒不算）
+        if (1..calm).contains(&o.removed_ms) && o.removed_ms + 1 < p.cancel_ms && p.reason == ON_TIME {
+            out.wrong.push(format!("{} 提前 {} 毫秒撤了", p.slug, p.cancel_ms - o.removed_ms));
+        }
         out.filled += usize::from(o.filled > 0);
         if p.accounted {
             out.settled += 1;
@@ -161,7 +172,12 @@ pub fn audit(r: &Rig) -> Audit {
                 out.pnl += if w == set { o.filled as f64 / 1e18 } else { 0.0 } - cost;
             }
         } else if m.winner.is_some() && now > m.card.get().end_of(m.start) + 30 * 60_000 {
-            out.wrong.push(format!("{} 出结果半小时了还没结清：{:?} {}", p.slug, p.phase, p.legs().map(|(s, l)| format!("{}{}", s.word(), l.state.word())).collect::<Vec<_>>().join("、")));
+            out.wrong.push(format!(
+                "{} 出结果半小时了还没结清：{:?} {}",
+                p.slug,
+                p.phase,
+                p.legs().map(|(s, l)| format!("{}{}", s.word(), l.state.word())).collect::<Vec<_>>().join("、")
+            ));
         }
     }
     // 同一边同一价位，任何时刻最多一张挂着
@@ -176,6 +192,14 @@ pub fn audit(r: &Rig) -> Audit {
             };
             if w[1].placed_ms < end {
                 out.wrong.push(format!("同一边同一价位同时挂了两张：{token}，{} 和 {}", w[0].id, w[1].id));
+            }
+            if w[0].filled > 0 {
+                out.wrong.push(format!(
+                    "成交过的价位又挂了一次：{token}，{}（成交 {}）之后是 {}",
+                    w[0].id,
+                    w[0].filled as f64 / 1e18,
+                    w[1].id
+                ));
             }
         }
     }

@@ -1139,7 +1139,19 @@ mod tests {
         let limits = crate::network::pacer::Limits { trading: 0, general: 0, auto: true, base: 220, others: 0 };
         let keys = vec!["主".to_string(), "备用".to_string()];
         let wallet = Arc::new(Wallet::ephemeral(56));
-        let api = Predict::new("http://127.0.0.1:9", &keys, wallet, false, limits, 50, Clock::simulated(1_000_000, 1.0), Arc::default(), rt.handle(), rt.handle()).unwrap();
+        let api = Predict::new(
+            "http://127.0.0.1:9",
+            &keys,
+            wallet,
+            false,
+            limits,
+            50,
+            Clock::simulated(1_000_000, 1.0),
+            Arc::default(),
+            rt.handle(),
+            rt.handle(),
+        )
+        .unwrap();
         let picked = |g: Group| Arc::ptr_eq(api.pick_key(g), &api.keys()[1]);
         // 主 Key 下单被限流：下单、撤单都换到备用；读取类也不再用它
         api.keys()[0].budget.note_answer(Group::Place, 429, &hyper::HeaderMap::new());

@@ -29,10 +29,11 @@ fn text(v: &Value) -> &str {
 }
 
 fn live(env: &Value) -> Live {
-    let mut e: Env = [("DRY_RUN", "true"), ("LIVE", "on"), ("PREOPEN_15M", "on"), ("PREOPEN_OPEN_QUIET_MINUTES", "0"), ("LIVE_MAX_DAILY_LOSS_USD", "0")]
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+    let mut e: Env =
+        [("DRY_RUN", "true"), ("LIVE", "on"), ("PREOPEN_15M", "on"), ("PREOPEN_OPEN_QUIET_MINUTES", "0"), ("LIVE_MAX_DAILY_LOSS_USD", "0")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
     e.extend(env.as_object().unwrap().iter().map(|(k, v)| (k.clone(), text(v).to_string())));
     Live::new(Config::from_env(&e).unwrap(), 1, "")
 }
@@ -87,8 +88,11 @@ fn stop_lines_trip_hold_and_lift_alike() {
                 }
                 other => panic!("{other}"),
             }
-            let mut said: Vec<String> =
-                [gate.check_loss(&book, &l, now), gate.check_cards(&book, &l, now)].iter().flat_map(|x| x.said.iter()).map(|x| x.0.rsplit_once(':').unwrap().0.trim_start_matches("preopen:").to_string()).collect();
+            let mut said: Vec<String> = [gate.check_loss(&book, &l, now), gate.check_cards(&book, &l, now)]
+                .iter()
+                .flat_map(|x| x.said.iter())
+                .map(|x| x.0.rsplit_once(':').unwrap().0.trim_start_matches("preopen:").to_string())
+                .collect();
             said.sort();
             assert_eq!(json!(said), s[5], "通知 {at}");
             told += said.len();
@@ -100,11 +104,19 @@ fn stop_lines_trip_hold_and_lift_alike() {
             assert!(near(&rec, &s[2]), "触发记录 {at}：{rec} {}", s[2]);
             let cards: BTreeMap<&str, Value> = gate.cards.iter().map(|(k, t)| (k.as_str(), trip(t))).collect();
             let want: BTreeMap<&str, &Value> = s[3].as_object().unwrap().iter().map(|(k, v)| (k.as_str(), v)).collect();
-            assert!(cards.len() == want.len() && cards.iter().all(|(k, v)| want.get(k).is_some_and(|w| near(v, w))), "单卡 {at}：{cards:?} {want:?}");
+            assert!(
+                cards.len() == want.len() && cards.iter().all(|(k, v)| want.get(k).is_some_and(|w| near(v, w))),
+                "单卡 {at}：{cards:?} {want:?}"
+            );
             let edge = day_end_ms(&today);
             for c in list(&s[4]) {
                 let card = CardId::of_key(text(&c[0])).unwrap();
-                assert_eq!(json!([gate.card_stopped(card, edge - 1), gate.card_stopped(card, edge)]), json!([c[1], c[2]]), "{} 今天明天 {at}", c[0]);
+                assert_eq!(
+                    json!([gate.card_stopped(card, edge - 1), gate.card_stopped(card, edge)]),
+                    json!([c[1], c[2]]),
+                    "{} 今天明天 {at}",
+                    c[0]
+                );
             }
         }
     }
@@ -130,9 +142,16 @@ fn money_gates_are_alike() {
             gate.note_spent(2_000, usd(&c[2]));
             let side = Cents(c[3].as_u64().unwrap() as u8).cost(Shares::whole(c[4].as_u64().unwrap()));
             let j = judge(&gate, &book, &l, now);
-            let (window, market) = book.iter().next().map_or(("btc-updown-15m-1793930400".to_string(), "7".to_string()), |(_, p)| (p.window.to_string(), p.market_id.to_string()));
+            let (window, market) = book.iter().next().map_or(("btc-updown-15m-1793930400".to_string(), "7".to_string()), |(_, p)| {
+                (p.window.to_string(), p.market_id.to_string())
+            });
             assert_eq!(json!(j.budget_problem(side).is_some()), c[5], "第 {n} 组 {c}：{:?}", j.budget_problem(side));
-            assert_eq!(json!(j.room_problem(&window, &market, side + side).is_some()), c[6], "第 {n} 组 {c}：{:?}", j.room_problem(&window, &market, side + side));
+            assert_eq!(
+                json!(j.room_problem(&window, &market, side + side).is_some()),
+                c[6],
+                "第 {n} 组 {c}：{:?}",
+                j.room_problem(&window, &market, side + side)
+            );
             refused += (c[5] == true) as usize;
         }
     }

@@ -138,7 +138,7 @@ pub mod tests {
             .chain(extra)
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        e.entry("PREOPEN_OWN_MARKETS".into()).or_insert(String::new());
+        e.entry("PREOPEN_OWN_MARKETS".into()).or_default();
         PreopenSettings::from_env(&e, true).unwrap()
     }
 

@@ -261,7 +261,8 @@ impl Store {
         let rows = self.read(move |c| {
             let mut q = c.prepare("SELECT slug, body FROM history WHERE start >= ?1 AND start < ?2")?;
             // 读到一半出错要报出来，不能悄悄只给一部分
-            let rows = q.query_map([from, to], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let rows =
+                q.query_map([from, to], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows.iter().filter_map(|(slug, body)| Pair::from_json(slug, body).ok()).map(Arc::new).collect())
         });
         rows.await.map_err(|_| "读线程已停止".to_string())?

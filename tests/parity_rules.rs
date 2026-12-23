@@ -161,7 +161,13 @@ fn testnet_hourly_links() {
     use preopen::market::cards::{card, parse_slug, use_testnet_links};
     let (btc, at) = (card("BTC-1H").unwrap(), 1_798_056_000_000);
     assert_eq!(parse_slug("btc-updown-1h-1798056000"), None, "正式网不认这种写法");
-    std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "testnet_hourly_links_inside", "--ignored"]).status().unwrap().success().then_some(()).unwrap();
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "testnet_hourly_links_inside", "--ignored"])
+        .status()
+        .unwrap()
+        .success()
+        .then_some(())
+        .unwrap();
     assert_eq!(btc.slug_of(at), "bitcoin-up-or-down-december-23-2026-3pm-et");
     use_testnet_links(false);
 }

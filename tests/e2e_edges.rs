@@ -58,7 +58,11 @@ fn a_rate_limited_placement_is_tried_again_and_costs_no_attempt() {
     r.start();
     r.wait("限流过后挂上", 30, || placed(&r, &s));
     let p = r.pair(&s).unwrap();
-    assert_eq!((p.attempt, r.eng().lock().book.strikes(&s), r.sim.orders_on(&s).len()), (0, 0, 2), "两边都没下成：不留记录、不算失败、盐也不变");
+    assert_eq!(
+        (p.attempt, r.eng().lock().book.strikes(&s), r.sim.orders_on(&s).len()),
+        (0, 0, 2),
+        "两边都没下成：不留记录、不算失败、盐也不变"
+    );
 }
 
 #[test]
@@ -100,7 +104,8 @@ fn a_fill_on_one_side_never_withdraws_the_other() {
 #[test]
 fn a_snapshot_is_whole_or_not_at_all() {
     // 挂单列表分好几页，中间一页读不到：整份作废，旧的继续用，不会把没读到的当成没有
-    let (mut r, _, _) = one(10.0, &[("PREOPEN_MARKETS", "btc5,eth5,bnb5"), ("PREOPEN_LEVELS", "48x10,47x10,46x10"), ("LIVE_ORDERS_PAGE", "10")]);
+    let (mut r, _, _) =
+        one(10.0, &[("PREOPEN_MARKETS", "btc5,eth5,bnb5"), ("PREOPEN_LEVELS", "48x10,47x10,46x10"), ("LIVE_ORDERS_PAGE", "10")]);
     r.start();
     let all = 2 * 3 * 4 * 2; // 两场、三张卡、四档、两边
     r.wait("都挂上", 30, || r.sim.open().len() == all);

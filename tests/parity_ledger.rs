@@ -37,13 +37,18 @@ fn near(a: f64, b: &Value) -> bool {
 
 /// 原项目测试里 `controller()` 的基本设置，加上这一局自己的。
 fn settings(env: &Value) -> PreopenSettings {
-    let mut e: Env = [("PREOPEN_15M", "on"), ("PREOPEN_OPEN_QUIET_MINUTES", "0")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let mut e: Env =
+        [("PREOPEN_15M", "on"), ("PREOPEN_OPEN_QUIET_MINUTES", "0")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     e.extend(env.as_object().unwrap().iter().map(|(k, v)| (k.clone(), text(v).to_string())));
     PreopenSettings::from_env(&e, true).unwrap()
 }
 
 fn side(v: &Value) -> Side {
-    if v == "up" { Side::Up } else { Side::Down }
+    if v == "up" {
+        Side::Up
+    } else {
+        Side::Down
+    }
 }
 
 fn book(rows: &Value) -> Book {
@@ -93,8 +98,25 @@ fn digest(b: &Book, p: &Pair, s: &PreopenSettings, now: i64) -> Value {
 }
 
 const FIELDS: [&str; 19] = [
-    "阶段", "两边", "已结清", "结清日", "结果", "盈亏", "试了几次", "下次重试", "被拒时刻", "迟到变动", "最后关头", "等最终记录", "可能挂着几张", "算失败", "超余额作废", "可归档",
-    "只等结算", "可重新挂", "拒单原因",
+    "阶段",
+    "两边",
+    "已结清",
+    "结清日",
+    "结果",
+    "盈亏",
+    "试了几次",
+    "下次重试",
+    "被拒时刻",
+    "迟到变动",
+    "最后关头",
+    "等最终记录",
+    "可能挂着几张",
+    "算失败",
+    "超余额作废",
+    "可归档",
+    "只等结算",
+    "可重新挂",
+    "拒单原因",
 ];
 
 fn row(v: &Value) -> Option<OrderRow> {
@@ -202,7 +224,10 @@ fn review_alike(b: &Book, want: &Value, n: usize) {
     assert!(close(t.one_pnl, &one["pnl"], 6e-5) && close(t.both_pnl, &both["pnl"], 6e-5), "{}", show());
     for (c, w) in r.cuts.iter().zip(list(&want["cuts"])) {
         let same = json!([c.seconds, c.kept, c.late]) == json!([w[0], w[1], w[4]]);
-        assert!(same && close(c.pnl, &w[2], 6e-5) && close(c.avoided, &w[3], 6e-5) && close(c.late_pnl, &w[5], 6e-5), "第 {n} 局早撤 {c:?} {w}");
+        assert!(
+            same && close(c.pnl, &w[2], 6e-5) && close(c.avoided, &w[3], 6e-5) && close(c.late_pnl, &w[5], 6e-5),
+            "第 {n} 局早撤 {c:?} {w}"
+        );
     }
     for (d, v) in ["2026-11-06", "2026-11-07"].iter().zip(list(&want["rebate"])) {
         assert!(close(review::rebate_of(&rows, d), v, 2e-6), "返佣 {d} {v}");
@@ -277,7 +302,10 @@ fn every_step_of_the_books_is_alike() {
                         let aside: Vec<_> = b.iter().map(|(_, p)| p).filter(|p| p.slug.starts_with(&format!("{key}@"))).collect();
                         let open = aside.iter().any(|p| !p.accounted);
                         waits += open as u32;
-                        let taken = open || aside.iter().any(|p| p.filled_any() && format!("0.{:02}", p.price.0) == price && p.shares == Shares::whole(shares.into()));
+                        let taken = open
+                            || aside.iter().any(|p| {
+                                p.filled_any() && format!("0.{:02}", p.price.0) == price && p.shares == Shares::whole(shares.into())
+                            });
                         stricter += taken as usize;
                         !taken
                     })
@@ -309,8 +337,11 @@ fn a_changed_setting_is_judged_alike() {
         }
         moved += relevel(&mut st, &s, &cal, now);
         st.book.audit().unwrap();
-        let mut got: Vec<Value> =
-            st.book.iter().map(|(_, p)| json!([&*p.up.as_ref().unwrap().hash, &*p.slug, p.level, p.attempt, word(differs(p, &s, &cal, now))])).collect();
+        let mut got: Vec<Value> = st
+            .book
+            .iter()
+            .map(|(_, p)| json!([&*p.up.as_ref().unwrap().hash, &*p.slug, p.level, p.attempt, word(differs(p, &s, &cal, now))]))
+            .collect();
         got.sort_by_key(|v| text(&v[0]).to_string());
         assert_eq!(json!(got), c["moved"], "第 {n} 组换档 {}", c["env"]);
     }

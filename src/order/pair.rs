@@ -748,7 +748,11 @@ impl Pair {
 
     /// 早就了结、只有复盘和领取还用得着的：移出内存，放进历史。
     pub fn aged(&self, before: i64) -> bool {
-        self.accounted && self.phase == Phase::Closed && self.start_ms > 0 && self.settle_from() < before && self.late.iter().all(|l| l.at < before)
+        self.accounted
+            && self.phase == Phase::Closed
+            && self.start_ms > 0
+            && self.settle_from() < before
+            && self.late.iter().all(|l| l.at < before)
     }
 
     /// 计入某个北京日的盈亏。
@@ -1216,7 +1220,7 @@ fn quote_of(body: &Value) -> Option<(Cents, Shares)> {
     };
     let price: i128 = scalar(price)?.parse().ok()?;
     let shares: u128 = scalar(order.get("takerAmount")?)?.parse().ok()?;
-    (price > 0 && price % CENT_WEI == 0 && price < 100 * CENT_WEI).then(|| (Cents((price / CENT_WEI) as u8), Shares(shares)))
+    (price > 0 && price % CENT_WEI == 0 && price < 100 * CENT_WEI).then_some((Cents((price / CENT_WEI) as u8), Shares(shares)))
 }
 
 impl fmt::Display for Pair {

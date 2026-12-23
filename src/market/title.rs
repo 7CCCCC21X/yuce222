@@ -17,8 +17,7 @@ static RANGE: LazyLock<Regex> = LazyLock::new(|| {
 static SINGLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2})(?::(\d{2}))?\s*([AP]M)\s*(?:ET|EST|EDT)\b").expect("内置正则"));
 /// 测试网的写法："December 23, 8PM UTC"。
-static SINGLE_UTC: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2})(?::(\d{2}))?\s*([AP]M)\s*UTC\b").expect("内置正则"));
+static SINGLE_UTC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2})(?::(\d{2}))?\s*([AP]M)\s*UTC\b").expect("内置正则"));
 static MONTH_DAY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"(?i)\b({})\s+(\d{{1,2}})\b", MONTHS.join("|"))).expect("内置正则"));
 
@@ -107,7 +106,10 @@ fn hourly(question: &str, start: i64) -> String {
         if same_day && (hour(num(&c, 1), half(&c, 3)), num(&c, 2)) == (at.hour, at.minute) {
             return String::new();
         }
-        return format!("Predict 市场写的时间（{}）和按链接推算的这一小时（{m:02}-{d:02} {:02}:{:02} UTC 起）对不上", &c[0], at.hour, at.minute);
+        return format!(
+            "Predict 市场写的时间（{}）和按链接推算的这一小时（{m:02}-{d:02} {:02}:{:02} UTC 起）对不上",
+            &c[0], at.hour, at.minute
+        );
     }
     let at = et_clock(start);
     let (_, m, d) = at.date.parts();

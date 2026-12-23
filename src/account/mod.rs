@@ -245,10 +245,14 @@ fn apply_part(eng: &Engine, part: &[OrderRow], started: i64, learned: &mut Vec<(
             .and_then(|p| p.legs().find(|(_, l)| *l.hash == *r.hash || *l.api_hash == *r.hash).map(|(s, l)| (s, l.id == r.id)));
         let Some((side, known)) = found else { continue };
         if st.book.get(id).is_some_and(|p| p.wrongly_done(side, started)) {
-            back.push(st.book.edit(id, |p| {
-                p.bring_back(side);
-                p.to_string()
-            }).unwrap_or_default());
+            back.push(
+                st.book
+                    .edit(id, |p| {
+                        p.bring_back(side);
+                        p.to_string()
+                    })
+                    .unwrap_or_default(),
+            );
         }
         if known && r.filled == 0 {
             continue; // 绝大多数：挂着、没成交
@@ -329,7 +333,8 @@ async fn sweep_orphans(eng: &Arc<Engine>) {
     let now = eng.now();
     let (lost, foreign): (Vec<Stranger>, Vec<Stranger>) = {
         let st = eng.lock();
-        let (lost, mut foreign): (Vec<Stranger>, Vec<Stranger>) = st.gate.snap.strangers.iter().filter(|s| s.ours).cloned().partition(|s| st.dropped.has(&s.hash));
+        let (lost, mut foreign): (Vec<Stranger>, Vec<Stranger>) =
+            st.gate.snap.strangers.iter().filter(|s| s.ours).cloned().partition(|s| st.dropped.has(&s.hash));
         foreign.retain(|s| !st.gate.foreign_ok.contains(&s.id));
         (lost, foreign)
     };
@@ -419,7 +424,7 @@ async fn ready(eng: &Arc<Engine>, checked: &mut bool) -> Option<String> {
             return Some(format!("登录 Predict 没成（{e}）"));
         }
     }
-    let Some(account) = eng.live().config.identity.account else { return None };
+    let account = eng.live().config.identity.account?;
     match eng.chain.account_owner(account.into()).await {
         Ok(owner) if owner.is_zero() => {
             *checked = false;

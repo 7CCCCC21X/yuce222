@@ -3,8 +3,8 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::rig::{env, Opts, Rig, KEY, NOON};
 use preopen::notify::LogRing;
@@ -94,7 +94,8 @@ fn login(at: SocketAddr, password: &str) -> (String, String) {
 #[test]
 fn nothing_is_shown_before_signing_in() {
     let c = console(&[]);
-    let paths = ["me", "overview", "events", "markets", "unplaced", "orders", "review", "risk", "limits", "latency", "health", "logs", "settings"];
+    let paths =
+        ["me", "overview", "events", "markets", "unplaced", "orders", "review", "risk", "limits", "latency", "health", "logs", "settings"];
     for p in paths {
         assert_eq!(call(c.at, "GET", &format!("/api/{p}"), &[], "").status, 401, "{p}");
     }
@@ -104,7 +105,9 @@ fn nothing_is_shown_before_signing_in() {
     // 页面本身可以打开，带着安全响应头
     let page = call(c.at, "GET", "/", &[], "");
     assert_eq!(page.status, 200);
-    assert!(page.header("content-security-policy").unwrap().contains("script-src 'self'") && page.header("x-frame-options") == Some("DENY"));
+    assert!(
+        page.header("content-security-policy").unwrap().contains("script-src 'self'") && page.header("x-frame-options") == Some("DENY")
+    );
     assert_eq!(call(c.at, "GET", "/healthz", &[], "").body, "ok");
     // 别的域名解析到本机也不认
     assert_eq!(call(c.at, "GET", "/", &[("host", "evil.example.net")], "").status, 421);
@@ -115,7 +118,12 @@ fn nothing_is_shown_before_signing_in() {
 fn attempt(at: SocketAddr, password: &str, from: &str, device: &str) -> (u16, Option<String>) {
     let body = json!({"user": "admin", "password": password}).to_string();
     let a = call(at, "POST", "/api/login", &[("x-forwarded-for", from), ("cookie", device)], &body);
-    let device = a.head.lines().filter_map(|l| l.split_once(": ")).find(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && v.starts_with("preopen_device=")).map(|(_, v)| v.split(';').next().unwrap().to_string());
+    let device = a
+        .head
+        .lines()
+        .filter_map(|l| l.split_once(": "))
+        .find(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && v.starts_with("preopen_device="))
+        .map(|(_, v)| v.split(';').next().unwrap().to_string());
     (a.status, device)
 }
 
@@ -223,7 +231,11 @@ fn changes_need_an_admin_the_token_and_the_same_site() {
     assert_eq!(act(&viewer, &their, &[], "act/pause", r#"{"confirm":true}"#).status, 403, "只读账号");
     assert_eq!(act(&admin, "", &[], "act/pause", r#"{"confirm":true}"#).status, 403, "没带校验码");
     assert_eq!(act(&admin, &their, &[], "act/pause", r#"{"confirm":true}"#).status, 403, "别人的校验码");
-    assert_eq!(act(&admin, &csrf, &[("origin", "https://evil.example.net")], "act/pause", r#"{"confirm":true}"#).status, 403, "别的网站发来的");
+    assert_eq!(
+        act(&admin, &csrf, &[("origin", "https://evil.example.net")], "act/pause", r#"{"confirm":true}"#).status,
+        403,
+        "别的网站发来的"
+    );
     for a in ["pause", "emergency", "cancel", "redeem", "foreign"] {
         assert_eq!(act(&admin, &csrf, &[], &format!("act/{a}"), "{}").status, 409, "{a} 要先确认");
     }
@@ -278,7 +290,13 @@ fn a_login_lasts_through_a_restart_until_signed_out() {
     assert_eq!(call(c.at, "POST", "/api/logout", &[("cookie", &cookie), ("x-csrf", &csrf)], r#"{"all":true}"#).status, 200);
     assert_eq!(call(c.at, "GET", "/api/me", &[("cookie", &cookie)], "").status, 401);
     // 经 HTTPS 反向代理时 Cookie 只走加密连接
-    let a = call(c.at, "POST", "/api/login", &[("x-forwarded-proto", "https"), ("host", "bot.example.com")], r#"{"user":"admin","password":"admin-password-1"}"#);
+    let a = call(
+        c.at,
+        "POST",
+        "/api/login",
+        &[("x-forwarded-proto", "https"), ("host", "bot.example.com")],
+        r#"{"user":"admin","password":"admin-password-1"}"#,
+    );
     let set = a.header("set-cookie").unwrap();
     assert!(["HttpOnly", "SameSite=Strict", "Secure"].iter().all(|w| set.contains(w)), "{set}");
 }
