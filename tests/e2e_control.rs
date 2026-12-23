@@ -547,3 +547,21 @@ fn resuming_under_the_account_line_says_what_to_do() {
     r.block(c.apply(&change(&[("LIVE_MAX_DAILY_LOSS_USD", "50")]), "测试")).unwrap();
     r.wait("重新挂上", 30, || r.eng().lock().gate.kill.is_none() && r.sim.open().len() >= 6);
 }
+
+#[test]
+fn the_hard_switch_withdraws_everything_whatever_the_console_saved() {
+    // 控制台进不去时的后备办法：在配置文件里关掉硬开关再重启
+    let mut r = rig(10.0, &[]);
+    settled(&r, 1);
+    r.block(r.app().control.apply(&change(&[("LIVE", "on"), ("PREOPEN_MAX_DAILY_LOSS_USD", "50")]), "测试")).unwrap();
+    r.wait("都挂着", 40, || r.sim.open().len() >= 8);
+    r.stop();
+    assert!(r.sim.open().len() >= 6, "停止时留在盘口");
+    r.env.insert("LIVE_TRADING_ALLOWED".into(), "off".into());
+    r.start();
+    r.wait("全部撤掉", 30, || r.sim.open().is_empty());
+    let sent = r.sim.orders().len();
+    r.pass(MIN);
+    assert_eq!(r.sim.orders().len(), sent, "不再挂新的");
+    assert!(r.eng().blocked().is_some_and(|w| w.contains("LIVE_TRADING_ALLOWED")), "{:?}", r.eng().blocked());
+}
