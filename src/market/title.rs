@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use regex::{Captures, Regex};
 
 use super::cards::{Card, CardKind};
-use crate::util::time::{et_clock, MONTHS};
+use crate::util::time::{et_clock, Wall, MONTHS};
 
 static WINDOW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(\d{1,2}):(\d{2})\s*([AP]M)?\s*[-–—~至到]\s*(\d{1,2}):(\d{2})\s*([AP]M)?\s*(?:ET|EST|EDT)\b").expect("内置正则")
@@ -16,6 +16,9 @@ static RANGE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static SINGLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2})(?::(\d{2}))?\s*([AP]M)\s*(?:ET|EST|EDT)\b").expect("内置正则"));
+/// 测试网的写法："December 23, 8PM UTC"。
+static SINGLE_UTC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2})(?::(\d{2}))?\s*([AP]M)\s*UTC\b").expect("内置正则"));
 static MONTH_DAY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"(?i)\b({})\s+(\d{{1,2}})\b", MONTHS.join("|"))).expect("内置正则"));
 
@@ -97,6 +100,15 @@ fn window(card: &Card, question: &str, start: i64) -> String {
 }
 
 fn hourly(question: &str, start: i64) -> String {
+    if let Some(c) = SINGLE_UTC.captures(question) {
+        let at = Wall::at(start, 0);
+        let (_, m, d) = at.date.parts();
+        let same_day = month_day(question).is_none_or(|(named, _)| named == (m, d));
+        if same_day && (hour(num(&c, 1), half(&c, 3)), num(&c, 2)) == (at.hour, at.minute) {
+            return String::new();
+        }
+        return format!("Predict 市场写的时间（{}）和按链接推算的这一小时（{m:02}-{d:02} {:02}:{:02} UTC 起）对不上", &c[0], at.hour, at.minute);
+    }
     let at = et_clock(start);
     let (_, m, d) = at.date.parts();
     if let Some((named, text)) = month_day(question) {
@@ -157,6 +169,11 @@ mod tests {
         assert_eq!(title_problem(h, "Bitcoin Up or Down - November 7, 11-12PM ET", at(11, 0)), "");
         assert!(!title_problem(h, "Bitcoin Up or Down - November 7, 3AM ET", at(2, 0)).is_empty());
         assert!(!title_problem(h, "Bitcoin Up or Down - November 6, 2AM ET", at(2, 0)).is_empty());
+        // 测试网的标题写 UTC
+        let utc = 1_798_056_000_000; // 2026-12-23 20:00 UTC
+        assert_eq!(title_problem(h, "Bitcoin Up or Down - December 23, 8PM UTC", utc), "");
+        assert!(!title_problem(h, "Bitcoin Up or Down - December 23, 9PM UTC", utc).is_empty());
+        assert!(!title_problem(h, "Bitcoin Up or Down - December 24, 8PM UTC", utc).is_empty());
         let d = card("BTC-1D").unwrap();
         let start = et_wall_ms(Date::ymd(2026, 11, 6), 12, 0);
         assert_eq!(title_problem(d, "Bitcoin Up or Down on November 7?", start), "");

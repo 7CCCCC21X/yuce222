@@ -86,6 +86,7 @@ impl App {
         let (store, loaded) = Store::open(&first.db, first.db_sync, boot.clock.clone(), metrics.clone())?;
         let saved = saved_env(loaded.settings.get(SAVED));
         let config = Config::load(&merged(&base, &saved));
+        crate::market::cards::use_testnet_links(config.identity.chain_id == 97);
         let threads = |name: &str, n: usize| {
             tokio::runtime::Builder::new_multi_thread().worker_threads(n).thread_name(name).enable_all().build().map_err(|e| e.to_string())
         };

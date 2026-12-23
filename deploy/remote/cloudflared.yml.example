@@ -1,0 +1,13 @@
+# Cloudflare 命名隧道：服务器只向外连，不用开防火墙端口，链接长期有效（不是 trycloudflare 那种临时链接）。
+# 需要：域名托管在 Cloudflare。强烈建议再在 Zero Trust → Access 里给这个域名加一道邮箱验证。
+#   cloudflared tunnel login
+#   cloudflared tunnel create preopen
+#   cloudflared tunnel route dns preopen bot.example.com
+#   把本文件放到 /etc/cloudflared/config.yml，然后 sudo cloudflared service install
+# 配合 preopen.env 里：WEB_ALLOWED_HOSTS=bot.example.com
+tunnel: preopen
+credentials-file: /etc/cloudflared/<隧道编号>.json
+ingress:
+  - hostname: bot.example.com
+    service: http://127.0.0.1:8787
+  - service: http_status:404

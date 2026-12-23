@@ -1,0 +1,56 @@
+[Unit]
+Description=Predict 预挂机器人
+Documentation=file:///opt/predict-preopen/current/docs
+Wants=network-online.target
+After=network-online.target time-sync.target
+# 一直重试，不会因为连续失败而放弃
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=preopen
+Group=preopen
+ExecStart=/opt/predict-preopen/current/predict-preopen --env /etc/predict-preopen/preopen.env run
+Restart=always
+RestartSec=2
+TimeoutStartSec=60
+TimeoutStopSec=30
+# 撤单循环卡住超过一分钟就重启；重启后接管挂单
+WatchdogSec=60
+KillSignal=SIGTERM
+
+StateDirectory=predict-preopen
+StateDirectoryMode=0750
+LogsDirectory=predict-preopen
+LogsDirectoryMode=0750
+WorkingDirectory=/var/lib/predict-preopen
+UMask=0077
+LimitNOFILE=65536
+
+# 收紧权限：只能写自己的数据和日志目录
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

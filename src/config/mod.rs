@@ -2,6 +2,7 @@
 //! 变量名、默认值、继承关系、校验规则沿用原项目，旧的配置可以直接搬过来。
 mod app;
 pub mod keys;
+pub mod names;
 mod preopen;
 mod read;
 

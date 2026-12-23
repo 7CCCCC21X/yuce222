@@ -35,7 +35,11 @@ pub const USAGE: &str = "用法：predict-preopen [--env 文件] <命令>\n\
   hash-password             生成控制台口令的哈希（从标准输入读口令）\n\
   handover-check            核对账户上的挂单和账本，找出旧机器人留下的单（只读）\n\
   migrate <旧账本> [旧状态库]  把旧机器人的预挂账本（和控制台保存的设置）复制过来；旧库只读\n\
+  check-config              只检查配置能不能读通（不联网）\n\
+  ledger-path               现在用的账本文件\n\
+  next-cancel               离下一次到点撤单还有几秒，没有挂单时输出 -1\n\
   backup [标记]             备份账本\n\
+  backups                   列出已有的备份\n\
   verify <文件>             检查一份账本或备份是否完整\n\
   restore <备份文件>        用备份换掉账本（程序必须已停止；现有账本先另存一份）\n\
   approve <standard|yield|predict>  人工确认后给交易所授权（会发链上交易、花 gas）\n\
@@ -58,14 +62,16 @@ pub fn read_env_file(path: &Path) -> Result<Env, String> {
     Ok(env)
 }
 
-/// 进程变量盖上配置文件；密钥可以放在单独的文件里：`<名字>_FILE`，或 systemd 的凭据目录。
+/// 进程变量盖上配置文件；密钥可以放在单独的文件里：`<名字>_FILE`，或 `SECRETS_DIR`（也认 systemd 的凭据目录）里的同名文件。
 pub fn environment(file: Option<&Path>) -> Result<Env, String> {
     let mut env = file.map_or(Ok(Env::new()), read_env_file)?;
     env.extend(std::env::vars());
-    if let Some(dir) = env.get("CREDENTIALS_DIRECTORY").map(PathBuf::from) {
+    for dir in ["CREDENTIALS_DIRECTORY", "SECRETS_DIR"].map(|d| env.get(d).filter(|d| !d.trim().is_empty()).map(|d| PathBuf::from(d.trim()))) {
+        let Some(dir) = dir else { continue };
         for name in SECRET_NAMES {
             let path = dir.join(name);
-            if path.is_file() && !env.get(name).is_some_and(|v| !v.trim().is_empty()) {
+            let set = |k: &str| env.get(k).is_some_and(|v| !v.trim().is_empty());
+            if path.is_file() && !set(name) && !set(&format!("{name}_FILE")) {
                 env.insert(format!("{name}_FILE"), path.display().to_string());
             }
         }
@@ -133,6 +139,7 @@ fn line(ok: bool, name: &str, text: impl std::fmt::Display) {
 pub fn check(env: &Env) -> Done {
     let c = effective(env);
     line(c.safe.is_empty(), "配置", if c.safe.is_empty() { "全部变量读通".to_string() } else { format!("安全模式\n{}", c.safe) });
+    warn_unknown(env);
     println!("   模式：{}；预挂开关 {}；接口 {}；账本 {}", if c.dry_run { "模拟运行（DRY_RUN=true）" } else { "真实环境" }, if c.preopen.enabled { "开" } else { "关" }, c.api_base, c.db.display());
     match open_ledger(&c.db) {
         Ok(db) => {
@@ -182,6 +189,34 @@ pub fn check(env: &Env) -> Done {
         let why = l.config.live_problem(l.wallet.maker_text());
         line(why.is_empty(), "真实下单", if why.is_empty() { "条件齐全，启动后会用真实资金下单".to_string() } else { why });
     });
+    Ok(())
+}
+
+fn warn_unknown(env: &Env) {
+    let odd = crate::config::names::unknown(env);
+    if !odd.is_empty() {
+        println!("⚠️ 没有这些变量，写了也不起作用：{}", odd.join("、"));
+    }
+}
+
+/// 只读配置，不联网、不写任何文件（升级前用）。
+pub fn check_config(env: &Env) -> Done {
+    let c = effective(env);
+    if !c.safe.is_empty() {
+        return Err(format!("配置有问题，启动后会进入安全模式（不下单）：\n{}", c.safe));
+    }
+    println!("配置读通：{}，预挂开关 {}", if c.dry_run { "模拟运行" } else { "真实环境" }, if c.preopen.enabled { "开" } else { "关" });
+    warn_unknown(env);
+    Ok(())
+}
+
+/// 离下一次到点撤单还有几秒（升级、重启挑空档用）。
+pub fn next_cancel(env: &Env) -> Done {
+    let c = Config::load(env);
+    let now = Clock::system().now_ms();
+    let rows = if c.db.exists() { records(&open_ledger(&c.db)?)?.0 } else { vec![] };
+    let next = rows.iter().filter(|p| p.phase == Phase::Active && p.cancel_ms > now).map(|p| p.cancel_ms).min();
+    println!("{}", next.map_or(-1, |t| (t - now) / 1000));
     Ok(())
 }
 
@@ -245,6 +280,23 @@ pub fn handover_check(env: &Env) -> Done {
     Ok(())
 }
 
+/// 用完就删的临时目录。
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(near: &Path) -> Result<Scratch, String> {
+        let dir = near.join(format!(".migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{} 建不了：{e}", dir.display()))?;
+        Ok(Scratch(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// 正在打开这个文件的进程（含 WAL 文件）。
 fn holders(path: &Path) -> Vec<u32> {
     let Ok(real) = path.canonicalize() else { return vec![] };
@@ -258,6 +310,34 @@ fn holders(path: &Path) -> Vec<u32> {
         }
     }
     out
+}
+
+/// 把别的程序的数据库整份复制到自己的目录再读：绝不用 SQLite 打开原文件，那样会在旁边建锁文件，
+/// 换成别的用户建的，旧程序就打不开了。复制期间原文件变过就重来。
+fn own_copy(from: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let wal = |p: &Path| {
+        let mut n = p.as_os_str().to_owned();
+        n.push("-wal");
+        PathBuf::from(n)
+    };
+    let stamp_of = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+    let to = dir.join(name);
+    for _ in 0..5 {
+        let before = stamp_of(from).ok_or_else(|| format!("找不到 {}", from.display()))?;
+        std::fs::copy(from, &to).map_err(|e| format!("读不了 {}：{e}", from.display()))?;
+        let _ = std::fs::remove_file(wal(&to));
+        if wal(from).exists() {
+            std::fs::copy(wal(from), wal(&to)).map_err(|e| format!("读不了 {}：{e}", wal(from).display()))?;
+        }
+        if stamp_of(from) == Some(before) {
+            // 副本是自己的：可以正常打开，把 WAL 合进去
+            let c = Connection::open(&to).map_err(|e| e.to_string())?;
+            let ok: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(|e| format!("{} 不完整：{e}", from.display()))?;
+            return if ok == "ok" { Ok(to) } else { Err(format!("{} 不完整：{ok}", from.display())) };
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Err(format!("{} 一直在变，复制不出完整的一份：先停掉旧机器人", from.display()))
 }
 
 pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> Done {
@@ -277,11 +357,11 @@ pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> 
             return Err(format!("{} 里已经有 {n} 条记录，不覆盖。确认不要了就先用 backup 存一份，再移走它", to.display()));
         }
     }
-    let old = open_ledger(from)?;
+    let dir = to.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let copies = Scratch::new(dir)?;
+    let old = open_ledger(&own_copy(from, &copies.0, "ledger.sqlite3")?)?;
     let (rows, odd) = records(&old)?;
-    if let Some(dir) = to.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
     let temp = to.with_extension("migrating");
     let _ = std::fs::remove_file(&temp);
     {
@@ -294,7 +374,7 @@ pub fn migrate(env: &Env, from: &Path, state: Option<&Path>, rehearse: bool) -> 
     }
     let mut imported = 0;
     if let Some(state) = state {
-        let s = open_ledger(state)?;
+        let s = open_ledger(&own_copy(state, &copies.0, "state.sqlite3")?)?;
         let text: Option<String> = s.query_row("SELECT v FROM records WHERE k='control:env'", [], |r| r.get(0)).ok();
         let all = text.and_then(|t| serde_json::from_str::<BTreeMap<String, Value>>(&t).ok()).unwrap_or_default();
         let mine: BTreeMap<String, String> = all

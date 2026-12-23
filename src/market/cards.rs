@@ -1,5 +1,7 @@
 //! 预挂能做的 29 张卡：15 分钟、5 分钟、小时、日涨跌。链接、场次边界、名字的规则与原项目一致。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::calendar::{Exchange, Hours};
 use crate::util::time::{beijing, et_clock, et_date, et_wall_ms, Date, HOUR_MS, MINUTE_MS, MONTHS};
 
@@ -7,7 +9,7 @@ use crate::util::time::{beijing, et_clock, et_date, et_wall_ms, Date, HOUR_MS, M
 pub enum CardKind {
     /// `{stem}-updown-{m}m-{开始秒}`
     Window,
-    /// `{stem}-up-or-down-{month}-{d}-{yyyy}-{h}am|pm-et`
+    /// `{stem}-up-or-down-{month}-{d}-{yyyy}-{h}am|pm-et`；测试网是 `{币}-updown-1h-{开始秒}`
     Hourly,
     /// `{stem}-up-or-down-on-{month}-{d}-{yyyy}`：前一天 12:00 ET 到当天 12:00 ET
     Daily,
@@ -45,6 +47,21 @@ pub struct Card {
     pub ticker: &'static str,
     /// 控制台的排列顺序。
     pub order: u8,
+}
+
+/// 接的是测试网：那里小时场的链接和正式网写法不同（2026-12-23 在公开测试网核对过）。
+static TESTNET: AtomicBool = AtomicBool::new(false);
+
+/// 启动时按链编号设一次。
+pub fn use_testnet_links(on: bool) {
+    TESTNET.store(on, Ordering::Relaxed);
+}
+
+fn stamp(text: &str) -> Option<i64> {
+    if text.is_empty() || !text.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<i64>().ok()?.checked_mul(1000)
 }
 
 /// 卡在 [`CARDS`] 里的下标。
@@ -240,6 +257,7 @@ impl Card {
     pub fn slug_of(&self, start: i64) -> String {
         match self.kind {
             CardKind::Window => format!("{}-updown-{}m-{}", self.stem, self.minutes, start.div_euclid(1000)),
+            CardKind::Hourly if TESTNET.load(Ordering::Relaxed) => format!("{}-{}", self.series(), start.div_euclid(1000)),
             CardKind::Hourly => {
                 let at = et_clock(start);
                 let (y, m, d) = at.date.parts();
@@ -263,12 +281,9 @@ impl Card {
         match self.kind {
             CardKind::Window => {
                 let rest = slug.strip_prefix(self.stem)?.strip_prefix("-updown-")?;
-                let second = rest.strip_prefix(if self.minutes == 5 { "5m-" } else { "15m-" })?;
-                if second.is_empty() || !second.bytes().all(|c| c.is_ascii_digit()) {
-                    return None;
-                }
-                second.parse::<i64>().ok()?.checked_mul(1000)
+                stamp(rest.strip_prefix(if self.minutes == 5 { "5m-" } else { "15m-" })?)
             }
+            CardKind::Hourly if TESTNET.load(Ordering::Relaxed) => stamp(slug.strip_prefix(&self.series())?.strip_prefix('-')?),
             CardKind::Hourly => {
                 // {stem}-up-or-down-{month}-{d}-{yyyy}-{h}am|pm-et
                 let rest = slug.strip_prefix(self.stem)?.strip_prefix("-up-or-down-")?.strip_suffix("-et")?;

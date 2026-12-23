@@ -1,0 +1,12 @@
+# 用自己的域名开放控制台（自动申请和续期 HTTPS 证书）。
+# 需要：域名解析到服务器，并且你自己在谷歌云防火墙放行 443（本项目的脚本不会改防火墙）。
+# 配合 preopen.env 里：WEB_BIND=127.0.0.1:8787 和 WEB_ALLOWED_HOSTS=bot.example.com
+bot.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+	}
+	# 只让自己的 IP 访问时打开下面几行
+	# @other not remote_ip 203.0.113.7
+	# respond @other 403
+}

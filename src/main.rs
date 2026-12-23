@@ -70,6 +70,10 @@ fn run(env: Env) -> Result<(), String> {
     if !live.trouble.is_empty() && !c.dry_run {
         tracing::warn!("现在不会下单：{}", live.trouble);
     }
+    let odd = preopen::config::names::unknown(&first.env);
+    if !odd.is_empty() {
+        app.eng.notes.tell("env:unknown", format!("⚠️ 配置里有不认识的变量，写了也不起作用：{}", odd.join("、")));
+    }
     let side = app.side().clone();
     if let Some(bind) = first.web.bind {
         let saved = app.web_sessions.take();
@@ -157,6 +161,12 @@ fn main() -> ExitCode {
         _ => cli::environment(file.as_deref()).and_then(|env| match command.as_str() {
             "run" => run(env),
             "check" => cli::check(&env),
+            "check-config" => cli::check_config(&env),
+            "next-cancel" => cli::next_cancel(&env),
+            "ledger-path" => {
+                println!("{}", Config::load(&env).db.display());
+                Ok(())
+            }
             "settings" => cli::settings(&env),
             "handover-check" => cli::handover_check(&env),
             "migrate" => cli::migrate(&env, &need(1, "旧账本的路径")?, arg(2).as_deref(), rehearse),

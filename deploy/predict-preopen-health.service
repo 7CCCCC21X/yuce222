@@ -1,0 +1,13 @@
+[Unit]
+Description=Predict 预挂机器人：健康检查
+
+[Service]
+Type=oneshot
+User=preopen
+Group=preopen
+ExecStart=/opt/predict-preopen/current/deploy/health.sh
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/predict-preopen
+ProtectHome=yes
+PrivateTmp=yes

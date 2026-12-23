@@ -154,3 +154,25 @@ fn settings_are_parsed_alike() {
     }
     assert!(good > 300 && bad > 300, "{good} 通过 {bad} 拒绝");
 }
+
+/// 测试网的小时场链接（2026-12-23 在公开测试网看到的真实写法）。单独一个进程级开关，放在这里不影响别的测试。
+#[test]
+fn testnet_hourly_links() {
+    use preopen::market::cards::{card, parse_slug, use_testnet_links};
+    let (btc, at) = (card("BTC-1H").unwrap(), 1_798_056_000_000);
+    assert_eq!(parse_slug("btc-updown-1h-1798056000"), None, "正式网不认这种写法");
+    std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "testnet_hourly_links_inside", "--ignored"]).status().unwrap().success().then_some(()).unwrap();
+    assert_eq!(btc.slug_of(at), "bitcoin-up-or-down-december-23-2026-3pm-et");
+    use_testnet_links(false);
+}
+
+#[test]
+#[ignore = "由 testnet_hourly_links 在单独的进程里运行"]
+fn testnet_hourly_links_inside() {
+    use preopen::market::cards::{card, parse_slug, use_testnet_links};
+    use_testnet_links(true);
+    let (btc, at) = (card("BTC-1H").unwrap(), 1_798_056_000_000);
+    assert_eq!(btc.slug_of(at), "btc-updown-1h-1798056000");
+    assert_eq!(parse_slug("btc-updown-1h-1798056000").map(|(c, s)| (c.get().key, s)), Some(("BTC-1H", at)));
+    assert_eq!(parse_slug("btc-updown-1h-"), None);
+}

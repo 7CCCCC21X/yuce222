@@ -282,15 +282,17 @@ fn soak(secs: u64, speed: f64, seed: u64) {
     }
     let a = audit(&r);
     let hours = (r.clock.now_ms() - NOON) as f64 / 3_600_000.0;
+    let (markets, limited) = {
+        let st = r.sim.st.lock();
+        (st.markets.len(), st.limited)
+    };
     let late = |q: f64| a.late.get(((a.late.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(0);
     println!(
-        "长跑 {:.0} 秒，相当于 {hours:.1} 小时（{speed} 倍速，种子 {seed}）：{} 场市场、{} 张单、{} 张有成交、{} 次故障、{} 次限流、被杀 {crashes} 次、内部崩溃 {} 次",
+        "长跑 {:.0} 秒，相当于 {hours:.1} 小时（{speed} 倍速，种子 {seed}）：{markets} 场市场、{} 张单、{} 张有成交、{} 次故障、{limited} 次限流、被杀 {crashes} 次、内部崩溃 {} 次",
         began.elapsed().as_secs_f64(),
-        r.sim.st.lock().markets.len(),
         a.orders,
         a.filled,
         life.faults,
-        r.sim.st.lock().limited,
         r.eng().panics()
     );
     println!("  到点撤掉 {} 张，交易所确认比计划晚：中位 {}、P99 {}、最大 {} 毫秒（模拟时间，含加速放大）；等到签名到期的 {} 张", a.late.len(), late(0.5), late(0.99), late(1.0), a.expired);
