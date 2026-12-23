@@ -10,7 +10,7 @@ pub mod lock;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,8 @@ struct Shared {
     metrics: Arc<Metrics>,
     /// 测试用：让提交失败。
     broken: AtomicBool,
+    /// 测试用：库文件最多几页，写满就是真正的“磁盘已满”；0 = 不限。
+    pages: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -145,6 +147,7 @@ impl Store {
             clock,
             metrics,
             broken: AtomicBool::new(false),
+            pages: AtomicU32::new(0),
         });
         let s = shared.clone();
         std::thread::Builder::new().name("db-write".into()).spawn(move || writer(s, conn, sync)).map_err(|e| e.to_string())?;
@@ -274,6 +277,12 @@ impl Store {
     }
 
     #[doc(hidden)]
+    pub fn limit_pages(&self, pages: u32) {
+        self.0.pages.store(pages, Ordering::Relaxed);
+        self.0.wake.notify_one();
+    }
+
+    #[doc(hidden)]
     pub fn break_writes(&self, broken: bool) {
         self.0.broken.store(broken, Ordering::Relaxed);
         self.0.wake.notify_one();
@@ -295,6 +304,10 @@ fn writer(s: Arc<Shared>, mut conn: Connection, sync: DbSync) {
             Pending { stop, ..std::mem::replace(&mut *p, Pending { stop, ..Default::default() }) }
         };
         let started = Instant::now();
+        let pages = s.pages.load(Ordering::Relaxed);
+        if pages > 0 {
+            let _ = conn.pragma_update(None, "max_page_count", pages);
+        }
         let result = if s.broken.load(Ordering::Relaxed) {
             Err("测试：写入被拦下".to_string())
         } else {
@@ -444,6 +457,32 @@ mod tests {
         assert!(!s.is_failing());
         let (_, l) = store(&path);
         assert!(l.pairs.is_empty(), "没发出去的单不留记录");
+        assert_eq!(l.settings["loss_stop"]["day"], "2026-12-23");
+    }
+
+    #[test]
+    fn a_full_disk_loses_nothing_that_was_saved() {
+        // 让 SQLite 真的报“database or disk is full”，再腾出空间
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.sqlite3");
+        let (s, _) = store(&path);
+        let row = |i: i64| Arc::new(sample(&format!("btc-updown-5m-{}", 1_798_048_800 + i * 300), 1_798_048_800_000));
+        assert_eq!(s.commit(row(0)).blocking_recv().unwrap(), Ok(()));
+        s.limit_pages(12);
+        let refused = (1..200).find(|i| s.commit(row(*i)).blocking_recv().unwrap().is_err()).expect("总会写满");
+        let (_, why) = s.failing().expect("写不进时说得出原因");
+        assert!(why.contains("full") && s.is_failing(), "{why}");
+        // 已经提交过的都在；没提交成的由调用方撤回，其他改动欠着
+        s.remove(row(refused).slug.clone());
+        s.set("loss_stop", Some(&json!({"day": "2026-12-23"})));
+        assert_eq!(crate::storage::backup::verify(&path).unwrap(), refused, "写满之前的一条都没丢");
+        s.limit_pages(1 << 30);
+        let until = Instant::now() + Duration::from_secs(8);
+        while (s.is_failing() || s.backlog() > 0) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (_, l) = store(&path);
+        assert_eq!((l.pairs.len() as i64, l.unreadable.len()), (refused, 0));
         assert_eq!(l.settings["loss_stop"]["day"], "2026-12-23");
     }
 

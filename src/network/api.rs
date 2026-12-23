@@ -939,4 +939,21 @@ mod tests {
         assert_eq!(&Predict::remove_body(true, &ids)[..], br#"{"ids":["1","2"]}"#);
         assert_eq!(mul_wei(490_000_000_000_000_000, 3_333_000_000_000_000_000), 1_633_170_000_000_000_000);
     }
+
+    #[test]
+    fn a_ready_key_carries_on_while_another_cools_down() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let limits = crate::network::pacer::Limits { trading: 0, general: 0, auto: true, base: 220, others: 0 };
+        let keys = vec!["主".to_string(), "备用".to_string()];
+        let wallet = Arc::new(Wallet::ephemeral(56));
+        let api = Predict::new("http://127.0.0.1:9", &keys, wallet, false, limits, 50, Clock::simulated(1_000_000, 1.0), Arc::default(), rt.handle(), rt.handle()).unwrap();
+        let picked = |g: Group| Arc::ptr_eq(api.pick_key(g), &api.keys()[1]);
+        // 主 Key 下单被限流：下单、撤单都换到备用；读取类也不再用它
+        api.keys()[0].budget.note_answer(Group::Place, 429, &hyper::HeaderMap::new());
+        assert!(picked(Group::Place) && picked(Group::Cancel) && picked(Group::Category));
+        // 备用只是读订单被限流：不挡撤单
+        api.keys()[1].budget.note_answer(Group::OrderRead, 429, &hyper::HeaderMap::new());
+        assert!(picked(Group::Cancel));
+        api.stop();
+    }
 }

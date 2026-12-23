@@ -342,3 +342,31 @@ fn a_cancel_held_up_by_the_limit_is_sent_again_soon_and_counted() {
     // 60 倍速：现实的 1 毫秒是模拟的 60 毫秒；两次各等一秒 = 现实 33 毫秒以上
     assert!(m.count(Stage::CancelDrift) >= 1 && m.summary(Stage::CancelDone).max > 30.0, "{:?}", m.summary(Stage::CancelDone));
 }
+
+#[test]
+fn a_new_protocol_win_is_redeemed_through_the_gateway() {
+    let start = NOON + 10 * MIN;
+    let mut r = Rig::prepare(Opts {
+        at: NOON - 2_000,
+        speed: 60.0,
+        lag_ms: 3_000,
+        ahead_min: 10,
+        env: env(&[("PREOPEN_AHEAD_MINUTES", "10"), ("PREOPEN_PREDICT_PROTOCOL", "on"), ("LIVE_AUTO_REDEEM", "on")]),
+    });
+    r.sim.st.lock().v2_cards = vec![preopen::market::CardId::of_key("BTC-5M").unwrap()];
+    r.start();
+    let s = slug(start);
+    r.wait("挂上", 20, || r.sim.open_on(&s).len() == 2);
+    r.sim.fill(&s, 1, 10);
+    let id = r.sim.st.lock().by_slug[&s];
+    r.until(start + 5 * MIN);
+    r.sim.resolve(&s, 1);
+    // 新协议的持仓编号 = 条件编号后面接一个字节的结果序号
+    let position = alloy_primitives::U256::from(id) * alloy_primitives::U256::from(256u64) + alloy_primitives::U256::from(1u64);
+    r.sim.st.lock().positions = vec![serde_json::json!({"amount": (10 * E18).to_string(), "market": {"id": id, "title": "一场"},
+        "outcome": {"indexSet": 1, "name": "Up", "positionId": position.to_string()}})];
+    r.wait("自动领取", 60, || r.sim.st.lock().sent_tx.len() == 1);
+    let gateway = r.eng().wallet.contracts.predict_gateway;
+    let raw = r.sim.st.lock().raw_tx[0].clone();
+    assert!(raw.windows(20).any(|w| w == gateway.as_slice()), "发给 Gateway 合约");
+}

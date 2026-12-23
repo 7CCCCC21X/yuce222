@@ -100,6 +100,8 @@ pub struct State {
     pub bnb: u128,
     pub positions: Vec<Value>,
     pub sent_tx: Vec<String>,
+    /// 广播过的原始交易。
+    pub raw_tx: Vec<Vec<u8>>,
     pub mine: bool,
     /// 走新协议的卡。
     pub v2_cards: Vec<CardId>,
@@ -144,6 +146,7 @@ fn kind_of(method: &str, path: &str) -> &'static str {
         ("GET", "/v1/orders" | "/v2/orders") => "orders",
         ("GET", "/v1/orders/matches" | "/v2/orders/matches") => "matches",
         ("GET", "/v1/positions") => "positions",
+        ("POST", "/v1/gateway/authorize/redeem") => "authorize",
         ("GET", x) if x.starts_with("/v1/orders/") || x.starts_with("/v2/orders/") => "order",
         ("GET", x) if x.starts_with("/v1/categories/") => "category",
         ("GET", x) if x.starts_with("/v1/series/") => "series",
@@ -619,6 +622,7 @@ impl Sim {
                 let data: Vec<Value> = rows.into_iter().map(|o| self.order_json(o)).collect();
                 Reply(200, json!({"success": true, "data": data, "cursor": cursor}))
             }
+            "authorize" => ok(json!({"validFrom": "1", "refBlock": "2", "nonce": "3", "signature": format!("0x{}", "ab".repeat(65))})),
             "positions" => Reply(200, json!({"success": true, "data": st.positions, "cursor": null})),
             "matches" => Reply(200, json!({"success": true, "data": [], "cursor": null})),
             _ => no(404, "not_found"),
@@ -645,8 +649,9 @@ impl Sim {
             }
             "eth_sendRawTransaction" => {
                 let raw = hex::decode(ask["params"][0].as_str().unwrap_or("").trim_start_matches("0x")).unwrap_or_default();
-                let hash = format!("0x{}", hex::encode(alloy_primitives::keccak256(raw)));
+                let hash = format!("0x{}", hex::encode(alloy_primitives::keccak256(&raw)));
                 st.sent_tx.push(hash.clone());
+                st.raw_tx.push(raw);
                 json!(hash)
             }
             "eth_getTransactionReceipt" => {
