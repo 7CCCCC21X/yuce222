@@ -11,3 +11,4 @@ ProtectSystem=strict
 ReadWritePaths=/var/lib/predict-preopen
 ProtectHome=yes
 PrivateTmp=yes
+UMask=0077

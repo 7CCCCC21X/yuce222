@@ -12,11 +12,15 @@ one_at_a_time
 [ -L "$HOME_DIR/current" ] || die "还没有安装过：先运行 install.sh"
 check_package "$PKG"
 OLD=$(current_release)
-as_service "$PKG/$APP" check-config || die "新版本读不通现在的配置，没有升级"
+# 先放进版本目录再试：安装包常解在 /root 或个人目录下，服务账户进不去
+NAME=$(put_release "$PKG")
+if ! as_service "$HOME_DIR/releases/$NAME/$APP" check-config; then
+  rm -rf "${HOME_DIR:?}/releases/$NAME"
+  die "新版本读不通现在的配置，没有升级"
+fi
 if [ -f "$(as_service "$HOME_DIR/current/$APP" ledger-path)" ]; then
   ok "账本已备份：$(as_service "$HOME_DIR/current/$APP" backup before-update)"
 fi
-NAME=$(put_release "$PKG")
 install -m 755 "$PKG/deploy/wrapper.sh" "$WRAPPER"
 put_units "$PKG/deploy"
 if ! systemctl is-active --quiet "$APP"; then
