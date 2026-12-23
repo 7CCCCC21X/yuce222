@@ -1,0 +1,313 @@
+//! 端到端：改设置、暂停、紧急停止、止损、交接、领取、模拟运行。
+mod common;
+
+use std::sync::Arc;
+
+use common::rig::{env, Opts, Rig, KEY, MAKER, NOON};
+use common::sim::{Fault, Sim, E18};
+use preopen::app::App;
+use preopen::control::{Changes, Pick};
+use preopen::order::pair::{Outcome, Pair, Phase};
+use preopen::util::num::Usd;
+
+const MIN: i64 = 60_000;
+
+fn slug(start: i64) -> String {
+    format!("btc-updown-5m-{}", start / 1000)
+}
+
+fn rig(speed: f64, extra: &[(&'static str, &str)]) -> Rig {
+    let mut e = env(&[("PREOPEN_AHEAD_MINUTES", "30")]);
+    e.extend(env(extra));
+    Rig::new(Opts { at: NOON + 10_000, speed, lag_ms: 3_000, ahead_min: 30, env: e })
+}
+
+/// 五场都挂着（5～30 分钟后开场的）。
+fn settled(r: &Rig, levels: usize) {
+    r.wait("能挂的场次都挂上", 20, || r.sim.open().len() >= 5 * 2 * levels && r.eng().queue.status().running == 0);
+}
+
+fn change(pairs: &[(&str, &str)]) -> Changes {
+    pairs.iter().map(|(k, v)| (k.to_string(), Some(v.to_string()))).collect()
+}
+
+fn hashes(r: &Rig) -> Vec<String> {
+    let mut v: Vec<String> = r.sim.open().into_iter().map(|o| o.hash).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn settings_change_without_a_restart() {
+    let r = rig(5.0, &[("PREOPEN_LEVELS", "47x20")]);
+    settled(&r, 2);
+    let before = hashes(&r);
+    let c = r.app().control.clone();
+    // 撤单时间：不动挂单
+    let p = c.preview(&change(&[("PREOPEN_CANCEL_SECONDS", "15")])).unwrap();
+    assert_eq!((p.impact.withdraw.1, p.changed.len()), (0, 1));
+    r.block(c.apply(&change(&[("PREOPEN_CANCEL_SECONDS", "15")]), "测试")).unwrap();
+    assert_eq!(hashes(&r), before);
+    assert!(r.pairs().iter().all(|p| p.cancel_ms == p.start_ms - 15_000));
+    // 在上面插一档：原来的 47×20 挪到第 3 档，不撤
+    let p = c.preview(&change(&[("PREOPEN_LEVELS", "48x15,47x20")])).unwrap();
+    assert_eq!(p.impact.withdraw.1, 0, "{p:?}");
+    r.block(c.apply(&change(&[("PREOPEN_LEVELS", "48x15,47x20")]), "测试")).unwrap();
+    r.wait("只补新的一档", 20, || r.sim.open().len() >= 5 * 2 * 3);
+    assert!(before.iter().all(|h| hashes(&r).contains(h)), "原来的单一张都没撤");
+    // 改第一档价格：预告会撤多少，撤掉后按新价格重挂
+    let p = c.preview(&change(&[("PREOPEN_PRICE_CENTS", "50")])).unwrap();
+    assert!(p.impact.withdraw.1 >= 10 && !p.warnings.is_empty());
+    r.block(c.apply(&change(&[("PREOPEN_PRICE_CENTS", "50")]), "测试")).unwrap();
+    let priced = |r: &Rig, cents: u128| r.sim.open().iter().filter(|o| o.maker * 100 / o.amount == cents).count();
+    r.wait("旧价撤光、新价挂上", 60, || priced(&r, 49) == 0 && priced(&r, 50) >= 8);
+    assert_eq!(r.sim.st.lock().duplicates, 0);
+    // 不合规的值整体拒绝，什么都不变
+    let e = c.preview(&change(&[("PREOPEN_EXPIRY_SECONDS", "300")])).unwrap_err();
+    assert!(!e.is_empty());
+    assert!(c.preview(&change(&[("DRY_RUN", "false")])).unwrap_err().contains("配置文件"));
+    r.eng().lock().book.audit().unwrap();
+}
+
+#[test]
+fn placed_orders_can_stay_as_they_are() {
+    let r = rig(20.0, &[("PREOPEN_KEEP_PLACED", "on")]);
+    settled(&r, 1);
+    let before = hashes(&r);
+    let c = r.app().control.clone();
+    let p = c.preview(&change(&[("PREOPEN_PRICE_CENTS", "45")])).unwrap();
+    assert!(p.impact.withdraw.1 == 0 && p.impact.stay.1 >= 10);
+    r.block(c.apply(&change(&[("PREOPEN_PRICE_CENTS", "45")]), "测试")).unwrap();
+    let next = NOON + 35 * MIN;
+    r.wait("新发布的场次按新价格挂", 90, || r.sim.orders_on(&slug(next)).len() == 2);
+    assert!(r.sim.orders_on(&slug(next)).iter().all(|o| o.maker * 100 / o.amount == 45));
+    let now = r.clock.now_ms();
+    let still = r.sim.open().iter().filter(|o| before.contains(&o.hash)).count();
+    let due = r.pairs().iter().filter(|p| p.cancel_ms > now && before.contains(&p.up.as_ref().unwrap().hash.to_string())).count();
+    assert_eq!(still, due * 2, "没到撤单时间的旧单都原样留着");
+}
+
+#[test]
+fn settings_survive_a_restart() {
+    let mut r = rig(5.0, &[]);
+    settled(&r, 1);
+    r.block(r.app().control.apply(&change(&[("PREOPEN_SHARES", "12"), ("PREOPEN_MAX_DAILY_LOSS_USD", "77")]), "测试")).unwrap();
+    r.restart();
+    let live = r.eng().live();
+    assert_eq!((live.config.preopen.levels[0].shares, live.config.preopen_max_daily_loss), (12, Usd::whole(77)));
+    assert!(r.app().control.acts().iter().any(|a| a.what.contains("10 → 12")));
+}
+
+#[test]
+fn pause_resume_and_emergency_stop() {
+    let mut r = rig(5.0, &[("PREOPEN_LEVELS", "48x10,47x10,46x10,45x10,44x10")]);
+    settled(&r, 6);
+    let c = r.app().control.clone();
+    let said = r.block(c.pause("测试"));
+    assert!(said.contains("撤掉") && !said.contains('⚠'), "{said}");
+    assert!(r.sim.open().is_empty());
+    r.pass(10_000);
+    assert!(r.sim.open().is_empty() && r.eng().hold().unwrap().contains("暂停"));
+    // 重启后仍然暂停
+    r.restart();
+    r.pass(20_000);
+    assert!(r.sim.open().is_empty());
+    let c = r.app().control.clone();
+    c.resume("测试", false).unwrap();
+    r.wait("恢复后重新挂上（撤单不算失败次数）", 40, || r.sim.open().len() >= 4 * 2 * 6);
+    assert_eq!(r.sim.st.lock().duplicates, 0, "重挂用了新的盐");
+    let said = r.block(c.emergency("测试"));
+    assert!(said.contains("紧急停止") && r.sim.open().is_empty(), "{said}");
+    assert!(c.resume("测试", false).unwrap_err().contains("再确认"));
+    assert!(c.resume("测试", true).is_ok());
+}
+
+#[test]
+fn a_pause_says_what_it_could_not_withdraw() {
+    let r = rig(5.0, &[]);
+    settled(&r, 1);
+    r.sim.fault("remove", Fault::Status(503, "service_unavailable"), 3);
+    let said = r.block(r.app().control.pause("测试"));
+    assert!(said.contains("没撤成"), "{said}");
+    r.wait("之后自动接着撤完", 30, || r.sim.open().is_empty());
+}
+
+#[test]
+fn picked_orders_are_withdrawn_alone() {
+    let r = rig(5.0, &[]);
+    settled(&r, 1);
+    let s = slug(NOON + 20 * MIN);
+    let said = r.block(r.app().control.cancel("测试", Pick::Window(s.clone())));
+    assert!(said.contains("撤掉 2 张"), "{said}");
+    assert!(r.sim.open().len() >= 8 && r.sim.open_on(&s).is_empty());
+}
+
+#[test]
+fn the_loss_line_trips_and_survives_a_restart() {
+    let mut r = rig(60.0, &[("PREOPEN_MAX_DAILY_LOSS_USD", "9"), ("PREOPEN_SHARES", "20")]);
+    let s = slug(NOON + 10 * MIN);
+    r.wait("挂上", 20, || r.sim.open_on(&s).len() == 2);
+    r.sim.fill(&s, 1, 20);
+    r.until(NOON + 15 * MIN);
+    r.sim.resolve(&s, 2); // 涨 20 份全亏：−$9.80
+    r.wait("触发止损，撤掉全部挂单", 40, || r.eng().blocked().is_some_and(|w| w.contains("预挂止损")) && r.sim.open().is_empty());
+    let placed = r.sim.orders().len();
+    r.restart();
+    r.pass(MIN);
+    assert_eq!(r.sim.orders().len(), placed, "重启绕不过止损");
+    // 把线改大：马上恢复
+    r.block(r.app().control.apply(&change(&[("PREOPEN_MAX_DAILY_LOSS_USD", "50")]), "测试")).unwrap();
+    r.wait("恢复挂单", 40, || r.sim.orders().len() > placed);
+}
+
+#[test]
+fn a_card_line_stops_that_card_alone() {
+    let r = rig(60.0, &[("PREOPEN_MARKETS", "btc5,eth5"), ("PREOPEN_CARD_MAX_DAILY_LOSS_USD", "9"), ("PREOPEN_SHARES", "20")]);
+    let s = slug(NOON + 10 * MIN);
+    r.wait("两张卡都挂上", 20, || r.sim.open_on(&s).len() == 2 && r.sim.open_on(&s.replace("btc", "eth")).len() == 2);
+    r.sim.fill(&s, 1, 20);
+    r.until(NOON + 15 * MIN);
+    r.sim.resolve(&s, 2);
+    let resting = |r: &Rig, key: &str| r.pairs().iter().filter(|p| p.key == key && p.phase == Phase::Active).count();
+    r.wait("只停 BTC", 40, || resting(&r, "BTC-5M") == 0 && resting(&r, "ETH-5M") > 0);
+    r.pass(6 * MIN);
+    assert!(resting(&r, "BTC-5M") == 0 && resting(&r, "ETH-5M") > 0);
+    let live = r.eng().live();
+    let why = { let e = r.eng(); let st = e.lock(); e.judge(&st, &live, |j| j.withdrawing()) };
+    assert_eq!(why, None, "整体没有停");
+}
+
+#[test]
+fn the_old_robot_and_this_one_never_share_an_account() {
+    // 另一个预挂程序（同一账户、同样的盐）已经挂着单，本程序的账本是空的
+    let mut first = rig(5.0, &[]);
+    settled(&first, 1);
+    let orders: Vec<_> = first.sim.open();
+    first.stop();
+    let env = first.env.clone();
+    let mut r = Rig::prepare(Opts { at: first.clock.now_ms(), speed: 5.0, lag_ms: 3_000, ahead_min: 30, env: vec![] });
+    {
+        // 把那些单搬到新的模拟交易所里，账本换成新的
+        let from = first.sim.st.lock();
+        let mut to = r.sim.st.lock();
+        (to.markets, to.by_slug, to.orders, to.by_id) = (from.markets.clone(), from.by_slug.clone(), from.orders.clone(), from.by_id.clone());
+    }
+    for (k, v) in env {
+        if !matches!(k.as_str(), "PREDICT_API_BASE" | "BSC_RPC_URL" | "PREOPEN_DB" | "BACKUP_DIR") {
+            r.env.insert(k, v);
+        }
+    }
+    r.start();
+    r.wait("认出别的预挂程序的单，先不挂", 30, || r.eng().hold().is_some_and(|w| w.contains("旧机器人")));
+    r.pass(20_000);
+    assert_eq!(r.sim.orders().len(), orders.len(), "一张都没多挂");
+    assert_eq!(r.sim.open().len(), orders.len(), "也绝不擅自撤它的单");
+    // 人工确认撤掉之后才开始
+    let said = r.block(r.app().control.settle_foreign("测试", true)).unwrap();
+    assert!(said.contains("撤掉"), "{said}");
+    r.wait("开始挂自己的", 40, || r.sim.open().len() >= 8 && r.eng().hold().is_none());
+}
+
+#[test]
+fn an_adopted_ledger_keeps_the_orders() {
+    // 账本一起搬过来：原单接管，排队位置不丢
+    let mut r = rig(5.0, &[]);
+    settled(&r, 1);
+    let before = hashes(&r);
+    r.stop();
+    r.start();
+    r.wait("接管完成", 20, || r.eng().hold().is_none());
+    r.pass(10_000);
+    assert!(before.iter().all(|h| hashes(&r).contains(h)));
+    assert_eq!(r.sim.st.lock().duplicates, 0);
+}
+
+#[test]
+fn a_win_is_redeemed_once() {
+    let r = rig(60.0, &[("LIVE_AUTO_REDEEM", "on")]);
+    let s = slug(NOON + 10 * MIN);
+    r.wait("挂上", 20, || r.sim.open_on(&s).len() == 2);
+    r.sim.fill(&s, 1, 10);
+    let id = r.sim.st.lock().by_slug[&s];
+    r.until(NOON + 15 * MIN);
+    r.sim.resolve(&s, 1);
+    {
+        let row = |market: u64, set: i64, shares: u128| {
+            serde_json::json!({"amount": (shares * E18).to_string(), "market": {"id": market, "title": "一场"},
+                               "outcome": {"indexSet": set, "name": "Up", "onChainId": Sim::token(market, set)}})
+        };
+        let mut st = r.sim.st.lock();
+        // 另一个市场不是本程序成交的：不碰
+        st.positions = vec![row(id, 1, 10), row(id, 2, 3), row(999_999, 1, 50)];
+    }
+    r.wait("赢了的自动领取", 60, || r.sim.st.lock().sent_tx.len() == 1);
+    r.pass(25 * MIN);
+    assert_eq!(r.sim.st.lock().sent_tx.len(), 1, "同一份持仓只领一次");
+    let sum = r.eng().redeem.summary();
+    assert_eq!(sum.counts.get("已领、Predict 仍列着"), Some(&1), "{sum:?}");
+}
+
+#[test]
+fn a_dry_run_sends_nothing() {
+    let mut o = Opts { at: NOON + 10_000, speed: 20.0, lag_ms: 3_000, ahead_min: 30, env: env(&[("DRY_RUN", "true"), ("PREOPEN_LEVELS", "47x10")]) };
+    o.env.push(("PREOPEN_AHEAD_MINUTES", "30".into()));
+    let mut r = Rig::prepare(o);
+    r.env.insert("PREOPEN_DRY_DB".into(), r.dir.path().join("dry.sqlite3").display().to_string());
+    r.start();
+    let resting = |r: &Rig| r.pairs().iter().filter(|p| p.phase == Phase::Active && p.placed_ms > 0).count();
+    r.wait("模拟挂上", 20, || resting(&r) >= 10);
+    r.restart();
+    r.pass(30_000);
+    assert!(resting(&r) >= 8, "重启后接管模拟单");
+    r.until(NOON + 15 * MIN);
+    let kinds: std::collections::BTreeSet<&str> = r.sim.st.lock().seen.iter().map(|s| s.kind).collect();
+    assert!(!kinds.contains("place") && !kinds.contains("remove") && !kinds.contains("auth"), "{kinds:?}");
+    assert!(r.sim.orders().is_empty() && r.sim.st.lock().sent_tx.is_empty());
+    assert!(r.pairs().iter().any(|p| p.phase != Phase::Active), "到点照样走撤单流程");
+}
+
+#[test]
+fn only_one_instance_uses_a_ledger() {
+    let r = rig(1.0, &[]);
+    let second = App::start(preopen::app::Boot { env: r.env.clone(), clock: r.clock.clone(), quotes: false });
+    assert!(second.err().unwrap().contains("已经有一个实例"));
+}
+
+#[test]
+fn a_wrong_confirmation_never_trades() {
+    for (k, v) in [("LIVE_CONFIRM", "0x0000000000000000000000000000000000000001"), ("LIVE_TRADING_ALLOWED", "off"), ("LIVE", "pause")] {
+        let r = rig(20.0, &[(k, v)]);
+        r.pass(30_000);
+        assert!(r.sim.orders().is_empty(), "{k}={v} 时不下单");
+    }
+    let _ = (KEY, MAKER);
+}
+
+#[test]
+fn a_database_locked_by_someone_else() {
+    let r = rig(20.0, &[]);
+    settled(&r, 1);
+    let other = rusqlite::Connection::open(r.eng().store.path()).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let s = slug(NOON + 10 * MIN);
+    r.wait("锁着的时候照样到点撤单", 60, || r.clock.now_ms() > NOON + 10 * MIN - 9_000 || r.sim.open_on(&s).is_empty() && r.sim.orders_on(&s).len() == 2);
+    assert!(r.sim.open_on(&s).is_empty() && r.clock.now_ms() < NOON + 10 * MIN - 9_000);
+    other.execute_batch("ROLLBACK").unwrap();
+    r.wait("放开后写回去", 20, || r.eng().store.backlog() == 0 && !r.eng().store.is_failing());
+}
+
+/// 结算口径：同一场里两边都成交时先对冲。
+#[test]
+fn both_sides_filled_is_a_sure_small_win() {
+    let r = rig(60.0, &[]);
+    let s = slug(NOON + 10 * MIN);
+    r.wait("挂上", 20, || r.sim.open_on(&s).len() == 2);
+    r.sim.fill(&s, 1, 10);
+    r.sim.fill(&s, 2, 10);
+    r.until(NOON + 15 * MIN);
+    r.sim.resolve(&s, 2);
+    let done = |r: &Rig| r.pair(&s).filter(|p| p.accounted);
+    r.wait("结算", 40, || done(&r).is_some());
+    let p: Arc<Pair> = done(&r).unwrap();
+    assert_eq!((p.pnl, p.result), (Usd::cents(20), Some(Outcome::Down)));
+}

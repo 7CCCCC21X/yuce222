@@ -391,6 +391,11 @@ impl Engine {
         }
     }
 
+    /// 撤单循环最近转过（10 秒内）。
+    pub fn cancel_alive(&self) -> bool {
+        self.now() - self.pulse.cancel.load(Ordering::Relaxed) < 10_000
+    }
+
     pub fn panics(&self) -> u64 {
         self.tasks.panics.load(Ordering::Relaxed)
     }

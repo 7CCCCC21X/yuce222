@@ -543,9 +543,10 @@ mod tests {
         assert!((r.total.pnl - (-4.9 + 0.2 + 3.14)).abs() < 1e-9);
         assert_eq!((r.total.one, r.total.one_won, r.total.both), (2, 1, 2));
         assert!((r.total.both_pnl - (0.2 + 0.08)).abs() < 1e-9, "{}", r.total.both_pnl);
-        assert!((r.total.ev - 0.34).abs() < 1e-9);
-        // 返佣：2% × 0.49 × 1/4 × 34 份
-        assert!((r.total.rebate - 0.02 * 0.49 * 0.25 * 34.0).abs() < 1e-9);
+        // 结算了 10 + 20 + 14 = 44 份，每份比 50¢ 便宜 1¢
+        assert!((r.total.ev - 0.44).abs() < 1e-9);
+        // 返佣：2% × 0.49 × 1/4 × 44 份
+        assert!((r.total.rebate - 0.02 * 0.49 * 0.25 * 44.0).abs() < 1e-9);
         assert_eq!((r.days.len(), r.cards[0].records, r.levels.len()), (2, 11, 1));
         // 1 分半之前看到的成交：2 分钟撤单就避开了
         let at = |s: i64| r.cuts.iter().find(|c| c.seconds == s).unwrap().clone();

@@ -82,6 +82,12 @@ codegen-units = 1
 panic = "unwind"
 debug = "line-tables-only"
 
+# 反复测量时用：编译快得多，速度和 release 接近
+[profile.perf]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
 [profile.dev]
 opt-level = 1
 

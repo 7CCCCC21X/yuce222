@@ -86,7 +86,8 @@ pub struct State {
     pub by_slug: HashMap<String, u64>,
     pub orders: HashMap<String, Order>,
     pub by_id: HashMap<String, String>,
-    pub faults: HashMap<&'static str, VecDeque<Fault>>,
+    /// 请求类别 → （只对哪一场的下单, 怎么坏）。
+    pub faults: HashMap<&'static str, VecDeque<(String, Fault)>>,
     pub seen: Vec<Seen>,
     /// 同一个哈希收到第二次。
     pub duplicates: usize,
@@ -220,7 +221,11 @@ impl Sim {
     }
 
     pub fn fault(&self, kind: &'static str, f: Fault, times: usize) {
-        self.st.lock().faults.entry(kind).or_default().extend(std::iter::repeat_n(f, times));
+        self.st.lock().faults.entry(kind).or_default().extend(std::iter::repeat_n((String::new(), f), times));
+    }
+    /// 只对某一场的下单动手脚。
+    pub fn fault_on(&self, slug: &str, f: Fault, times: usize) {
+        self.st.lock().faults.entry("place").or_default().extend(std::iter::repeat_n((slug.to_string(), f), times));
     }
     pub fn clear_faults(&self) {
         self.st.lock().faults.clear();
@@ -363,7 +368,10 @@ impl Sim {
         }
         let (fault, (ok, heads)) = {
             let mut st = self.st.lock();
-            let fault = st.faults.get_mut(kind).and_then(VecDeque::pop_front);
+            let slug = if kind == "place" { self.slug_of(&st, &body) } else { String::new() };
+            let list = st.faults.entry(kind).or_default();
+            let at = list.iter().position(|(on, _)| on.is_empty() || *on == slug);
+            let fault = at.and_then(|i| list.remove(i)).map(|x| x.1);
             let admit = self.admit(&mut st, kind);
             (fault, admit)
         };
@@ -411,6 +419,15 @@ impl Sim {
             out = out.header(k, v);
         }
         Ok(out.body(Full::new(Bytes::from(reply.1.to_string()))).unwrap())
+    }
+
+    /// 下单正文说的是哪一场。
+    fn slug_of(&self, st: &State, body: &[u8]) -> String {
+        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let node = v.get("order").unwrap_or(&v["data"]["order"]);
+        let token = node.get("tokenId").or_else(|| node.get("positionId")).and_then(Value::as_str).unwrap_or("0");
+        let id = token.parse::<u128>().unwrap_or(0) as u64 / 1000;
+        st.markets.get(&id).map(|m| m.slug.clone()).unwrap_or_default()
     }
 
     fn handle(&self, kind: &'static str, path: &str, body: &[u8], signed: bool) -> Reply {
@@ -656,6 +673,16 @@ impl Sim {
         let mut st = self.st.lock();
         self.sweep_expired(&mut st);
         st.orders.values().filter(|o| o.status == "OPEN").cloned().collect()
+    }
+    /// 只看某一场。
+    pub fn open_on(&self, slug: &str) -> Vec<Order> {
+        let id = self.st.lock().by_slug.get(slug).copied().unwrap_or(0);
+        self.open().into_iter().filter(|o| o.market == id).collect()
+    }
+    pub fn orders_on(&self, slug: &str) -> Vec<Order> {
+        let st = self.st.lock();
+        let id = st.by_slug.get(slug).copied().unwrap_or(0);
+        st.orders.values().filter(|o| o.market == id).cloned().collect()
     }
     pub fn orders(&self) -> Vec<Order> {
         self.st.lock().orders.values().cloned().collect()

@@ -1,0 +1,426 @@
+//! 控制台的 HTTP 服务。默认只监听本机；所有接口都要登录，改动还要管理员和防跨站校验。
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future::IntoFuture;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use tokio::sync::watch;
+
+use super::auth::{verify_password, Role, Session, Sessions};
+use super::system::Probe;
+use super::view;
+use crate::config::{keys, WebAuth};
+use crate::control::{Changes, Control, Pick};
+use crate::engine::Engine;
+use crate::notify::LogRing;
+use crate::review::{self, Archived, Filter, Week};
+use crate::util::time::beijing;
+
+const COOKIE: &str = "preopen_sid";
+const SESSIONS: &str = "web_sessions";
+/// 状态推送的间隔。
+const PUSH: Duration = Duration::from_millis(1_000);
+
+pub struct Web {
+    pub control: Arc<Control>,
+    pub logs: Arc<LogRing>,
+    auth: WebAuth,
+    sessions: Sessions,
+    pub probe: Probe,
+    push: watch::Sender<Arc<str>>,
+    /// 归档计数：一小时更新一次。
+    archived: Mutex<Option<(i64, Arc<Archived>)>>,
+}
+
+type Shared = Arc<Web>;
+
+fn say(code: StatusCode, text: impl Into<String>) -> Response {
+    (code, Json(json!({"error": text.into()}))).into_response()
+}
+
+impl Web {
+    pub fn new(control: Arc<Control>, logs: Arc<LogRing>, saved: Option<&Value>) -> Shared {
+        let live = control.eng.live();
+        let web = Web {
+            auth: live.config.web.clone(),
+            sessions: Sessions::default(),
+            probe: Probe::default(),
+            push: watch::Sender::new("{}".into()),
+            archived: Mutex::new(None),
+            control,
+            logs,
+        };
+        web.sessions.load(saved, web.control.eng.now());
+        web.probe.sample(web.data_dir().as_path());
+        Arc::new(web)
+    }
+
+    fn eng(&self) -> &Arc<Engine> {
+        &self.control.eng
+    }
+
+    fn data_dir(&self) -> std::path::PathBuf {
+        self.eng().store.path().parent().map(|p| p.to_path_buf()).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| ".".into())
+    }
+
+    fn save_sessions(&self) {
+        self.eng().store.set(SESSIONS, Some(&self.sessions.to_json()));
+    }
+
+    /// 只认写在配置里的主机名和本机地址，防止别的网站把域名解析到本机来冒用。
+    fn host_ok(&self, headers: &HeaderMap) -> bool {
+        let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else { return false };
+        let name = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.split(':').next().unwrap_or("") };
+        matches!(name, "localhost" | "127.0.0.1" | "::1") || self.auth.hosts.iter().any(|h| h.eq_ignore_ascii_case(name) || h.eq_ignore_ascii_case(host))
+    }
+
+    async fn archived(&self) -> Arc<Archived> {
+        let now = self.eng().now();
+        if let Some((_, a)) = self.archived.lock().as_ref().filter(|x| now - x.0 < 3_600_000) {
+            return a.clone();
+        }
+        let got = self.eng().store.read(review::archived_counts).await;
+        let counts = Arc::new(got.ok().and_then(Result::ok).unwrap_or_default());
+        *self.archived.lock() = Some((now, counts.clone()));
+        counts
+    }
+
+    /// 后台：量系统状况、把最新状态推给打开着的页面。
+    pub async fn pump(self: Arc<Self>) {
+        let mut n = 0u32;
+        while !self.eng().stopping() {
+            if n % 2 == 0 {
+                self.probe.sample(self.data_dir().as_path());
+            }
+            n = n.wrapping_add(1);
+            if self.push.receiver_count() > 0 {
+                let text: Arc<str> = view::overview(self.eng(), &self.probe.read()).to_string().into();
+                self.push.send_replace(text);
+            }
+            tokio::time::sleep(PUSH).await;
+        }
+    }
+}
+
+fn cookie(headers: &HeaderMap) -> Option<String> {
+    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|kv| {
+        let (k, v) = kv.trim().split_once('=')?;
+        (k == COOKIE).then(|| v.to_string())
+    })
+}
+
+/// 每个请求都过：主机名、安全响应头。
+async fn guard(State(web): State<Shared>, req: Request, next: Next) -> Response {
+    if !web.host_ok(req.headers()) {
+        return say(StatusCode::MISDIRECTED_REQUEST, "这个地址不在允许的主机名里（WEB_ALLOWED_HOSTS）");
+    }
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    for (k, v) in [
+        ("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"),
+        ("x-frame-options", "DENY"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
+    ] {
+        h.insert(k, HeaderValue::from_static(v));
+    }
+    h.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    res
+}
+
+/// 登录后才能用的接口；改动类的还要管理员、同源和校验码。
+async fn signed_in(State(web): State<Shared>, mut req: Request, next: Next) -> Response {
+    let now = web.eng().now();
+    let Some(session) = cookie(req.headers()).and_then(|t| web.sessions.find(&t, now)) else {
+        return say(StatusCode::UNAUTHORIZED, "请先登录");
+    };
+    if req.method() != Method::GET {
+        let text = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        if session.role != Role::Admin {
+            return say(StatusCode::FORBIDDEN, "只读账号不能操作");
+        }
+        if text("x-csrf") != session.csrf {
+            return say(StatusCode::FORBIDDEN, "页面已过期，刷新后再试");
+        }
+        let origin = text("origin");
+        if !origin.is_empty() && origin.split("://").nth(1) != Some(text("host").as_str()) {
+            return say(StatusCode::FORBIDDEN, "来源不对");
+        }
+    }
+    req.extensions_mut().insert(session);
+    next.run(req).await
+}
+
+async fn login(State(web): State<Shared>, headers: HeaderMap, Json(v): Json<Value>) -> Response {
+    let now = web.eng().now();
+    let wait = web.sessions.wait_ms(now);
+    if wait > 0 {
+        return say(StatusCode::TOO_MANY_REQUESTS, format!("连续输错太多次，{} 秒后再试", wait / 1000 + 1));
+    }
+    if web.auth.password_hash.is_empty() {
+        return say(StatusCode::SERVICE_UNAVAILABLE, "还没有设置口令：在服务器上运行 predict-preopen hash-password，把结果写进 WEB_PASSWORD_HASH");
+    }
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let (user, password) = (text("user"), text("password"));
+    let (admin, viewer) = (web.auth.password_hash.clone(), web.auth.viewer_hash.clone());
+    let right_user = user == web.auth.user;
+    // 算哈希要几十毫秒，放到专门的线程；用户名不对也照算，时间上看不出差别
+    let role = tokio::task::spawn_blocking(move || {
+        if verify_password(&password, &admin) {
+            Some(Role::Admin)
+        } else if !viewer.is_empty() && verify_password(&password, &viewer) {
+            Some(Role::Viewer)
+        } else {
+            None
+        }
+    })
+    .await
+    .unwrap_or(None)
+    .filter(|_| right_user);
+    web.sessions.note_try(role.is_some(), now);
+    let Some(role) = role else {
+        tracing::warn!("控制台登录失败");
+        return say(StatusCode::UNAUTHORIZED, "用户名或口令不对");
+    };
+    let (token, s) = web.sessions.open(&user, role, now, web.auth.session_hours);
+    web.save_sessions();
+    tracing::info!("控制台登录：{user}{}", if role == Role::Viewer { "（只读）" } else { "" });
+    let secure = headers.get("x-forwarded-proto").is_some_and(|p| p == "https");
+    let set = format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}", web.auth.session_hours * 3600, if secure { "; Secure" } else { "" });
+    let mut res = Json(me_json(&s)).into_response();
+    if let Ok(v) = HeaderValue::from_str(&set) {
+        res.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    res
+}
+
+fn me_json(s: &Session) -> Value {
+    json!({"user": s.user, "admin": s.role == Role::Admin, "csrf": s.csrf, "until": s.until, "version": view::VERSION})
+}
+
+async fn logout(State(web): State<Shared>, headers: HeaderMap, Json(v): Json<Value>) -> Response {
+    if v.get("all").and_then(Value::as_bool) == Some(true) {
+        web.sessions.close_all();
+    } else if let Some(t) = cookie(&headers) {
+        web.sessions.close(&t);
+    }
+    web.save_sessions();
+    let mut res = Json(json!({"ok": true})).into_response();
+    let gone = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+    res.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&gone).expect("固定文本"));
+    res
+}
+
+type Params = Query<HashMap<String, String>>;
+
+fn param<'a>(q: &'a Params, k: &str) -> &'a str {
+    q.get(k).map_or("", String::as_str)
+}
+
+async fn events(State(web): State<Shared>) -> impl IntoResponse {
+    let mut rx = web.push.subscribe();
+    let first: Arc<str> = view::overview(web.eng(), &web.probe.read()).to_string().into();
+    let stream = futures_util::stream::unfold((Some(first), rx.clone()), move |(first, mut r)| async move {
+        let text = match first {
+            Some(t) => t,
+            None => {
+                r.changed().await.ok()?;
+                r.borrow_and_update().clone()
+            }
+        };
+        Some((Ok::<_, Infallible>(Event::default().data(&*text)), (None, r)))
+    });
+    rx.mark_unchanged();
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+async fn review_page(State(web): State<Shared>, q: Params) -> Response {
+    let eng = web.eng().clone();
+    let archived = web.archived().await;
+    let cards = param(&q, "cards");
+    let f = Filter {
+        first: param(&q, "from").into(),
+        last: param(&q, "to").into(),
+        cards: (!cards.is_empty()).then(|| cards.split(',').filter_map(crate::market::CardId::of_key).collect()),
+        week: match param(&q, "week") {
+            "weekend" => Week::Weekend,
+            "weekday" => Week::Weekday,
+            _ => Week::All,
+        },
+    };
+    let rows: Vec<_> = eng.lock().book.iter().map(|x| x.1.clone()).collect();
+    // 几万条记录要算一会儿，不占服务线程
+    match tokio::task::spawn_blocking(move || serde_json::to_value(review::build(&rows, &archived, &f))).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        _ => say(StatusCode::INTERNAL_SERVER_ERROR, "复盘没算出来"),
+    }
+}
+
+async fn settings(State(web): State<Shared>) -> Json<Value> {
+    let live = web.eng().live();
+    Json(json!({
+        "settings": keys::describe(&live.config, &web.control.saved()), "safe": live.config.safe, "trouble": live.trouble, "dry": live.config.dry_run,
+        "acts": web.control.acts().into_iter().take(60).collect::<Vec<_>>(),
+    }))
+}
+
+fn changes(v: &Value) -> Result<Changes, String> {
+    let m = v.get("changes").and_then(Value::as_object).ok_or("没有要改的内容")?;
+    m.iter()
+        .map(|(k, v)| match v {
+            Value::Null => Ok((k.clone(), None)),
+            Value::String(s) => Ok((k.clone(), Some(s.clone()))),
+            Value::Number(n) => Ok((k.clone(), Some(n.to_string()))),
+            _ => Err(format!("{k} 的值格式不对")),
+        })
+        .collect()
+}
+
+async fn preview(State(web): State<Shared>, Json(v): Json<Value>) -> Response {
+    match changes(&v).and_then(|c| web.control.preview(&c)) {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => say(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn apply(State(web): State<Shared>, Extension(s): Extension<Session>, Json(v): Json<Value>) -> Response {
+    let list = match changes(&v) {
+        Ok(c) => c,
+        Err(e) => return say(StatusCode::BAD_REQUEST, e),
+    };
+    match web.control.apply(&list, &format!("控制台 {}", s.user)).await {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => say(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// 人工操作。要紧的必须带 `confirm: true`。
+async fn act(State(web): State<Shared>, Extension(s): Extension<Session>, axum::extract::Path(what): axum::extract::Path<String>, Json(v): Json<Value>) -> Response {
+    let who = format!("控制台 {}", s.user);
+    let c = &web.control;
+    let sure = v.get("confirm").and_then(Value::as_bool) == Some(true);
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    if matches!(what.as_str(), "pause" | "emergency" | "cancel" | "redeem" | "foreign") && !sure {
+        return say(StatusCode::CONFLICT, "这个操作要先确认");
+    }
+    let done: Result<String, String> = match what.as_str() {
+        "pause" => Ok(c.pause(&who).await),
+        "emergency" => Ok(c.emergency(&who).await),
+        "resume" => c.resume(&who, sure),
+        "cancel" => {
+            let pick = match (text("card"), text("window"), text("slug")) {
+                (k, _, _) if !k.is_empty() => Pick::Card(k),
+                (_, w, _) if !w.is_empty() => Pick::Window(w),
+                (_, _, p) if !p.is_empty() => Pick::Record(p),
+                _ => Pick::All,
+            };
+            Ok(c.cancel(&who, pick).await)
+        }
+        "redeem" => c.redeem(&who).await.map(|r| if r.lines.is_empty() { format!("没有可领取的。{}", r.note) } else { r.lines.join("\n") }),
+        "foreign" => c.settle_foreign(&who, text("how") == "remove").await,
+        "backup" => {
+            let dir = web.eng().live().config.backup_dir.clone();
+            crate::app::backup_now(web.eng(), &dir, "manual").await.map(|p| format!("已备份到 {}", p.display()))
+        }
+        _ => return say(StatusCode::NOT_FOUND, "没有这个操作"),
+    };
+    match done {
+        Ok(t) => Json(json!({"ok": true, "text": t})).into_response(),
+        Err(e) => say(StatusCode::CONFLICT, e),
+    }
+}
+
+/// 给监控脚本的健康检查：不用登录，只回一个词。
+async fn healthz(State(web): State<Shared>) -> Response {
+    let e = web.eng();
+    let bad = e.store.is_failing() || e.stopping();
+    (if bad { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK }, if bad { "bad" } else { "ok" }).into_response()
+}
+
+fn asset(kind: &'static str, body: &'static str) -> Response {
+    let mut res = Response::new(Body::from(body));
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
+}
+
+pub fn router(web: Shared) -> Router {
+    let inside = Router::new()
+        .route("/api/me", get(|Extension(s): Extension<Session>| async move { Json(me_json(&s)) }))
+        .route("/api/overview", get(|State(w): State<Shared>| async move { Json(view::overview(w.eng(), &w.probe.read())) }))
+        .route("/api/events", get(events))
+        .route("/api/markets", get(|State(w): State<Shared>| async move { Json(view::markets(w.eng())) }))
+        .route("/api/unplaced", get(|State(w): State<Shared>| async move { Json(view::unplaced(w.eng())) }))
+        .route(
+            "/api/orders",
+            get(|State(w): State<Shared>, q: Params| async move {
+                Json(view::orders(w.eng(), param(&q, "view"), param(&q, "card"), param(&q, "find"), param(&q, "page").parse().unwrap_or(0)))
+            }),
+        )
+        .route("/api/review", get(review_page))
+        .route("/api/risk", get(|State(w): State<Shared>| async move { Json(view::risk(w.eng())) }))
+        .route("/api/limits", get(|State(w): State<Shared>| async move { Json(view::limits(w.eng())) }))
+        .route("/api/latency", get(|State(w): State<Shared>| async move { Json(view::latency(w.eng())) }))
+        .route("/api/health", get(|State(w): State<Shared>| async move { Json(view::health(w.eng(), &w.probe.read())) }))
+        .route(
+            "/api/logs",
+            get(|State(w): State<Shared>, q: Params| async move {
+                let rows = w.logs.read(param(&q, "after").parse().unwrap_or(0), param(&q, "level"), param(&q, "find"), 400);
+                Json(json!({"rows": rows, "notes": w.eng().notes.recent(100), "today": beijing(w.eng().now()).date.to_string()}))
+            }),
+        )
+        .route("/api/settings", get(settings))
+        .route("/api/settings/preview", post(preview))
+        .route("/api/settings/apply", post(apply))
+        .route("/api/act/{what}", post(act))
+        .route("/api/logout", post(logout))
+        .route_layer(middleware::from_fn_with_state(web.clone(), signed_in));
+    Router::new()
+        .route("/", get(|| async { asset("text/html; charset=utf-8", include_str!("assets/index.html")) }))
+        .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", include_str!("assets/app.js")) }))
+        .route("/app.css", get(|| async { asset("text/css; charset=utf-8", include_str!("assets/app.css")) }))
+        .route("/icon.svg", get(|| async { asset("image/svg+xml", include_str!("assets/icon.svg")) }))
+        .route("/healthz", get(healthz))
+        .route("/api/login", post(login))
+        .merge(inside)
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn_with_state(web.clone(), guard))
+        .with_state(web)
+}
+
+/// 监听并服务到程序停止。返回实际监听的地址。
+pub async fn serve(web: Shared, bind: SocketAddr) -> Result<SocketAddr, String> {
+    let listener = tokio::net::TcpListener::bind(bind).await.map_err(|e| format!("控制台监听 {bind} 没成：{e}"))?;
+    let at = listener.local_addr().map_err(|e| e.to_string())?;
+    let eng = web.eng().clone();
+    let on = tokio::runtime::Handle::current();
+    let pump = web.clone();
+    eng.supervise(&on, "控制台推送", move |_| pump.clone().pump());
+    let app = router(web);
+    let (me, last) = (eng.clone(), eng.clone());
+    eng.spawn(&on, "控制台", async move {
+        let done = axum::serve(listener, app).with_graceful_shutdown(async move { me.stopped().await }).into_future();
+        // 打开着的推送连接不会自己结束：停止时最多等一会儿
+        let stop = async {
+            last.stopped().await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        tokio::select! { _ = done => {}, _ = stop => {} }
+    });
+    Ok(at)
+}

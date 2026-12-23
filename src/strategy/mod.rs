@@ -190,7 +190,9 @@ pub mod tests {
 
     fn state(rows: Vec<Pair>) -> State {
         let mut st = State::default();
-        rows.into_iter().for_each(|p| drop(st.book.insert(p).unwrap()));
+        for p in rows {
+            st.book.insert(p).unwrap();
+        }
         st
     }
 

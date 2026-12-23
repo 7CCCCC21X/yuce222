@@ -629,7 +629,7 @@ mod tests {
         assert!(news.changed && news.said[0].1.contains("🛑"));
         // 后来赢回来也不恢复
         b.insert(lost(&today, Usd::whole(30), 3)).unwrap();
-        assert!(judge(&g, &b, &l, now).withdrawing().unwrap().contains("现在 -$20.00"));
+        assert!(judge(&g, &b, &l, now).withdrawing().unwrap().contains("现在 −$20.00"));
         assert_eq!(g.check_loss(&b, &l, now), StopNews::default());
         // 重启后读回来仍然停着
         let back = Trip::from_json(&g.loss.clone().unwrap().to_json()).unwrap();

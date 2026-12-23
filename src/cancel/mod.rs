@@ -719,6 +719,7 @@ pub async fn run(eng: Arc<Engine>) {
     let (mut reserved_at, mut seen) = (0, i64::MAX);
     while !eng.stopping() {
         let now = eng.now();
+        eng.pulse.cancel.store(now, Ordering::Relaxed);
         turn(&eng, seen);
         seen = now;
         eng.sweeps.refresh(now);

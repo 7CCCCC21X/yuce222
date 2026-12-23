@@ -7,6 +7,7 @@
 pub mod account;
 pub mod app;
 pub mod cancel;
+pub mod cli;
 pub mod config;
 pub mod control;
 pub mod discovery;
@@ -25,5 +26,6 @@ pub mod settlement;
 pub mod signing;
 pub mod storage;
 pub mod strategy;
+pub mod telegram;
 pub mod util;
 pub mod web;

@@ -12,6 +12,8 @@ use crate::util::text::span;
 pub struct Pulse {
     pub login: AtomicI64,
     pub snapshot: AtomicI64,
+    /// 撤单循环每转一圈记一次。
+    pub cancel: AtomicI64,
     pub fills: AtomicU64,
 }
 

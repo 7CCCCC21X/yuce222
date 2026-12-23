@@ -116,7 +116,7 @@ fn general() -> Vec<Setting> {
         s("LIVE_REDEEM_MIN_USD", "misc", Form::Number(vec!["0", "0.5", "1", "2", "5"], "$", "都领"), "小额赢单暂不领取", "0～1000。价值低于这个数的先不领，省 gas；调低后下一轮就领。"),
         s("LIVE_REDEEM_MAX_GWEI", "misc", Form::Number(vec!["1", "3", "10", "20"], "gwei", "不限"), "领取时的 gas 价上限", "0～10000。链上 gas 价高于这个数时先不领。"),
         s("LIVE_NOTIFY", "misc", onoff(), "Telegram 普通通知", "关了以后仍会发重要提醒：止损触发、停住不动、领取失败、账本写不进、对账不符。"),
-        s("LIVE_ORPHAN_CANCEL", "misc", onoff(), "自动撤掉没有记录的预挂单", "账户里出现在本机器人的场次上、但账本里没有的挂单，2 分钟后自动撤掉。和旧机器人交接期间请先关掉。"),
+        s("LIVE_ORPHAN_CANCEL", "misc", onoff(), "自动撤掉没有记录的预挂单", "本程序自己发过、账本里却没有记录的挂单，2 分钟后自动撤掉。别的程序（比如旧机器人）挂的单从不自动撤，只提醒并先停止新挂。"),
         s("PREOPEN_RECONCILE", "misc", onoff(), "每小时对账", "拿 Predict 的成交记录和账本逐场核对，对不上就提醒；只提醒，不改账。"),
     ]
 }

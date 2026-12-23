@@ -68,6 +68,8 @@ pub struct App {
     pub control: Arc<Control>,
     /// 提醒的出口，交给 Telegram。
     pub inbox: Option<tokio::sync::mpsc::Receiver<String>>,
+    /// 上次运行时还没过期的控制台登录。
+    pub web_sessions: Option<Value>,
     core: Option<Runtime>,
     urgent: Urgent,
     side: Option<Runtime>,
@@ -147,7 +149,8 @@ impl App {
         adopt(&eng);
         eng.check_stops();
         let control = Control::new(eng.clone(), base, saved, settings.get("control_log"));
-        let app = App { eng, control, inbox: Some(inbox), core: Some(core), urgent, side: Some(side), _lock: lock };
+        let web_sessions = settings.get("web_sessions").cloned();
+        let app = App { eng, control, inbox: Some(inbox), web_sessions, core: Some(core), urgent, side: Some(side), _lock: lock };
         app.run_loops();
         Ok(app)
     }
@@ -245,16 +248,4 @@ async fn backup_loop(eng: Arc<Engine>) {
 pub async fn backup_now(eng: &Engine, dir: &Path, tag: &str) -> Result<std::path::PathBuf, String> {
     let (dir, tag, now) = (dir.to_path_buf(), tag.to_string(), eng.now());
     eng.store.on_reader(move |c| crate::storage::backup::backup(c, &dir, now, &tag)).await.map_err(|_| "读线程已停止".to_string())?
-}
-
-/// 进程环境变量，加上 `<名字>_FILE` 指向的密钥文件。
-pub fn process_env() -> Result<Env, String> {
-    let mut env: Env = std::env::vars().collect();
-    crate::config::read_secret_files(&mut env)?;
-    Ok(env)
-}
-
-/// 设置表里的一个值（测试用）。
-pub fn setting(v: &Value, key: &str) -> Option<String> {
-    v.get(key)?.as_str().map(str::to_string)
 }
