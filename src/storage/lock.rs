@@ -3,6 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub struct InstanceLock {
@@ -21,6 +22,7 @@ impl InstanceLock {
             .write(true)
             .create(true)
             .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW) // 锁文件不该是链接：跟过去会清空别的文件
             .open(path)
             .map_err(|e| format!("锁文件 {} 打不开：{e}", path.display()))?;
         // SAFETY: 描述符来自仍然打开着的 file。
@@ -55,6 +57,12 @@ mod tests {
     fn only_one_instance() {
         let dir = tempfile::tempdir().unwrap();
         let path = lock_path(&dir.path().join("a.sqlite3"));
+        let victim = dir.path().join("别的文件");
+        std::fs::write(&victim, "不能动").unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        assert!(InstanceLock::acquire(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "不能动");
+        std::fs::remove_file(&path).unwrap();
         let first = InstanceLock::acquire(&path).unwrap();
         let why = InstanceLock::acquire(&path).err().unwrap();
         assert!(why.contains("已经有一个实例"), "{why}");

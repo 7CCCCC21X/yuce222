@@ -164,7 +164,7 @@ async fn snapshot(eng: &Arc<Engine>) -> Result<(), String> {
     let balance = balance(eng).await.map_err(failed)?;
     let read_ms = eng.now() - started;
     eng.metrics.record(Stage::Snapshot, began.elapsed());
-    let strangers = strangers(eng, &rows);
+    let strangers = strangers(eng, &rows).await;
     let reserved: Usd = rows.iter().filter(|r| r.bid).map(|r| Usd((r.stake as i128) - portion(r.stake, r.filled, r.amount))).sum();
     let pace = eng.api.main().budget.orders_pace();
     let page_ms = if pace > 220.0 { (PAGE_MS * 220.0 / pace).max(PAGE_MIN_MS) } else { PAGE_MS };
@@ -271,30 +271,36 @@ fn apply_part(eng: &Engine, part: &[OrderRow], started: i64, learned: &mut Vec<(
 }
 
 /// 从单上写的字段反推：是不是预挂程序（本程序或原 Python 版）挂的。盐由市场、价格、份数、档位算出，对得上就是。
-pub fn preopen_made(eng: &Engine, r: &OrderRow) -> bool {
+pub fn preopen_made(chain: u64, maker_lower: &str, r: &OrderRow) -> bool {
     let (Ok(want), true) = (r.salt.parse::<u64>(), r.bid && r.amount > 0 && r.expires > 0) else { return false };
     let price = portion(r.stake, WEI as u128, r.amount);
     if price <= 0 || price % CENT_WEI != 0 || price >= WEI {
         return false;
     }
     let (price, shares) = (Cents((price / CENT_WEI) as u8), Shares(r.amount).to_string());
-    let chain = eng.wallet.contracts.chain_id;
-    (0..16).any(|level| {
-        (0..64)
-            .any(|attempt| salt(chain, eng.wallet.maker_lower(), &r.market_id, &r.token, r.expires, price, &shares, level, attempt) == want)
-    })
+    let hit = |level, attempt| salt(chain, maker_lower, &r.market_id, &r.token, r.expires, price, &shares, level, attempt) == want;
+    (0..16).any(|level| (0..64).any(|attempt| hit(level, attempt)))
 }
 
 /// 账户上不在本程序账本里的单。
-fn strangers(eng: &Engine, rows: &[OrderRow]) -> Vec<Stranger> {
+async fn strangers(eng: &Arc<Engine>, rows: &[OrderRow]) -> Vec<Stranger> {
     let now = eng.now();
     let mut unknown: Vec<&OrderRow> = vec![];
     for part in rows.chunks(500) {
         let st = eng.lock();
         unknown.extend(part.iter().filter(|r| st.book.by_hash(&r.hash).is_none() && st.book.by_order_id(r.v2, &r.id).is_none()));
     }
-    // 认过的不再认一遍：每认一张要试一百多个盐
+    // 认过的不再认一遍：每认一张最多试一千个盐，约一毫秒；第一次可能有几千张，放到后台线程算
     let before: HashMap<String, (i64, bool)> = eng.lock().gate.snap.strangers.iter().map(|s| (s.id.clone(), (s.since, s.ours))).collect();
+    let fresh: Vec<OrderRow> = unknown.iter().filter(|r| !before.contains_key(&r.id)).map(|r| (*r).clone()).collect();
+    let ours: HashSet<String> = if fresh.is_empty() {
+        HashSet::new()
+    } else {
+        let (chain, maker) = (eng.wallet.contracts.chain_id, eng.wallet.maker_lower().to_string());
+        let find = move || fresh.into_iter().filter(|r| preopen_made(chain, &maker, r)).map(|r| r.id).collect();
+        // 算到一半出错时当作都是预挂的：先不开挂，等人看过
+        tokio::task::spawn_blocking(find).await.unwrap_or_else(|_| unknown.iter().map(|r| r.id.clone()).collect())
+    };
     unknown
         .into_iter()
         .map(|r| Stranger {
@@ -305,7 +311,7 @@ fn strangers(eng: &Engine, rows: &[OrderRow]) -> Vec<Stranger> {
             stake: Usd(r.stake.min(i128::MAX as u128) as i128),
             v2: r.v2,
             since: before.get(&r.id).map_or(now, |b| b.0),
-            ours: before.get(&r.id).map_or_else(|| preopen_made(eng, r), |b| b.1),
+            ours: before.get(&r.id).map_or_else(|| ours.contains(&r.id), |b| b.1),
         })
         .collect()
 }

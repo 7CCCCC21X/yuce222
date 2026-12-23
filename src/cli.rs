@@ -658,9 +658,6 @@ pub fn approve(env: &Env, what: &str) -> Done {
         "predict" => (false, true),
         _ => return Err("要写明给哪一套授权：standard（普通市场）、yield（收益型市场）、predict（新协议）".into()),
     };
-    if !std::io::stdin().is_terminal() {
-        return Err("授权必须在终端里人工确认，不能用脚本代劳".into());
-    }
     let c = effective(env);
     if !c.safe.is_empty() {
         return Err(format!("配置有问题，先改好：{}", c.safe));
@@ -669,6 +666,9 @@ pub fn approve(env: &Env, what: &str) -> Done {
         return Err(
             "现在是模拟运行（DRY_RUN=true），不发任何链上交易。要授权，先在配置里写 DRY_RUN=false（LIVE 可以继续关着，不会下单）".into()
         );
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err("授权必须在终端里人工确认，不能用脚本代劳".into());
     }
     let max = (c.redeem_max_gwei_milli.max(0) as u128) * 1_000_000;
     let rt = runtime()?;
@@ -725,6 +725,22 @@ mod tests {
         assert_eq!((e["A"].as_str(), e["B"].as_str(), e["C"].as_str(), e["D"].as_str()), ("1", "x y", "#z", ""));
         std::fs::write(&p, "坏的一行\n").unwrap();
         assert!(read_env_file(&p).unwrap_err().contains("第 1 行"));
+    }
+
+    #[test]
+    fn approving_is_refused_in_a_dry_run() {
+        // 默认就是模拟运行；开关写错字也按模拟
+        for dry in [None, Some("true"), Some("fasle")] {
+            let mut env = Env::new();
+            env.insert("PREDICT_PRIVATE_KEY".into(), format!("0x{}", "11".repeat(32)));
+            if let Some(d) = dry {
+                env.insert("DRY_RUN".into(), d.into());
+            }
+            for what in ["standard", "yield", "predict"] {
+                let why = approve(&env, what).unwrap_err();
+                assert!(why.contains("模拟运行") || why.contains("配置有问题"), "{dry:?} {what}：{why}");
+            }
+        }
     }
 
     #[test]

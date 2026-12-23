@@ -80,6 +80,26 @@ pub struct State {
     pub dropped: Dropped,
     /// 场次 → 其中按旧档位表保持原样的记录：清完之前不往这一场加档。
     pub frozen: HashMap<Arc<str>, Vec<Rid>>,
+    /// 正在按新设置重新认领挂着的单：认完之前不知道哪几场要保持原样，先不挂新的。
+    pub adopting: u32,
+}
+
+/// 从换上新设置之前拿到，认领完再放开；中途出错也会放开。
+pub struct Adopting(Arc<Engine>);
+
+impl Adopting {
+    pub fn begin(eng: &Arc<Engine>) -> Adopting {
+        eng.lock().adopting += 1;
+        Adopting(eng.clone())
+    }
+}
+
+impl Drop for Adopting {
+    fn drop(&mut self) {
+        self.0.lock().adopting -= 1;
+        self.0.bells.scan.notify_one();
+        self.0.bells.place.notify_one();
+    }
 }
 
 impl State {

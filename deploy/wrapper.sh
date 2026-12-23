@@ -27,8 +27,8 @@ case "${1:-}" in
     new=$(mktemp "$SECRETS/.new.XXXXXX") && chown "root:$RUN_USER" "$new" && chmod 640 "$new" || exit 1
     printf '%s' "$value" >"$new" && mv -f "$new" "$SECRETS/$2" || { rm -f "$new"; exit 1; }
     echo "已保存 $SECRETS/$2。重启服务后生效：sudo systemctl restart $APP" ;;
-  migrate | restore)
-    # 要读别的账户的文件，所以用 root 启动；程序把源文件复制出来之后，自己换成服务账户的身份再写
+  migrate)
+    # 要读旧机器人账户的文件，所以用 root 启动；程序把源文件复制出来之后，自己换成服务账户的身份再写
     exec "$BIN" --env "$CONF" "$@" ;;
   *) exec runuser -u "$RUN_USER" -- "$BIN" --env "$CONF" "$@" ;;
 esac

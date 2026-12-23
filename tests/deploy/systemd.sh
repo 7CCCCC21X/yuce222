@@ -140,14 +140,14 @@ check "恢复之后是暂停状态" "has 'runuser -u preopen -- grep -a -q . \$(
 
 echo "== 服务账户被人控制之后，借 root 的命令做不了别的事"
 D=/var/lib/predict-preopen
-in_vm "echo top-secret >/root/only-root && chmod 600 /root/only-root; stat -c %U:%G:%a /etc/shadow /etc/sudoers /root/only-root" >"$T/before"
+in_vm "echo top-secret >/root/only-root && cp '$file' /root/private.sqlite3 && chmod 600 /root/only-root /root/private.sqlite3; stat -c %U:%G:%a /etc/shadow /etc/sudoers /root/only-root" >"$T/before"
 in_vm "systemctl stop predict-preopen"
 # 在自己的目录里到处放指向系统文件的链接，然后等管理员来恢复、安装、升级
-in_vm "runuser -u preopen -- sh -c 'mv $D/backups $D/old-backups; ln -s /root $D/backups; ln -s /etc/shadow $D/preopen.dry.sqlite3.new; ln -s /etc/sudoers $D/x.sqlite3; ln -s /root/only-root $D/stolen.sqlite3'"
-in_vm "predict-preopen restore '$D/stolen.sqlite3'; predict-preopen restore '$D/x.sqlite3'; bash /root/a/deploy/install.sh" >"$T/evil.log" 2>&1
+in_vm "runuser -u preopen -- sh -c 'mv $D/backups $D/old-backups; ln -s /root $D/backups; ln -s /etc/shadow $D/preopen.dry.sqlite3.new; ln -s /etc/sudoers $D/x.sqlite3; ln -s /root/only-root $D/stolen.sqlite3; ln -s /root/private.sqlite3 $D/private.sqlite3'"
+in_vm "predict-preopen restore '$D/stolen.sqlite3'; predict-preopen restore '$D/x.sqlite3'; predict-preopen restore '$D/private.sqlite3' && echo 恢复了别人的账本; bash /root/a/deploy/install.sh" >"$T/evil.log" 2>&1
 check "系统文件的归属和权限没变" "in_vm 'stat -c %U:%G:%a /etc/shadow /etc/sudoers /root/only-root' | cmp -s - '$T/before'"
-check "root 才能读的内容没有被带出来" "! grep -q top-secret '$T/evil.log' && ! has 'grep -rq top-secret $D /var/log/predict-preopen'"
-in_vm "rm -f $D/backups $D/preopen.dry.sqlite3.new $D/x.sqlite3 $D/stolen.sqlite3; mv $D/old-backups $D/backups; systemctl start predict-preopen"
+check "root 才能读的内容没有被带出来" "! grep -qE 'top-secret|恢复了别人的账本' '$T/evil.log' && ! has 'grep -rq top-secret $D /var/log/predict-preopen'"
+in_vm "rm -f $D/backups $D/preopen.dry.sqlite3.new $D/x.sqlite3 $D/stolen.sqlite3 $D/private.sqlite3; mv $D/old-backups $D/backups; systemctl start predict-preopen"
 check "清掉链接后照常启动" "well 20"
 
 echo "== 断电重启"

@@ -869,6 +869,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_address_is_used_while_names_cannot_be_looked_up() {
+        // 解析结果过期了、解析服务器又答不出来：旧地址照用，不等，也不丢
+        let host = "没有这个域名.invalid";
+        let old: Vec<SocketAddr> = vec!["127.0.0.1:9".parse().unwrap(), "127.0.0.2:9".parse().unwrap()];
+        let long_ago = Instant::now().checked_sub(DNS_TTL * 3).unwrap();
+        DNS.lock().insert(format!("{host}:9"), (long_ago, old.clone()));
+        let t = Instant::now();
+        assert_eq!(resolve(host, 9).await.unwrap(), old);
+        assert!(t.elapsed() < Duration::from_millis(50), "{:?}", t.elapsed());
+        assert!(look_up(host, 9).await.is_err());
+        assert_eq!(resolve(host, 9).await.unwrap(), old, "解析失败不能把旧地址弄丢");
+        // 几条连接从不同的地址试起；IPv6 留在最后
+        let six: SocketAddr = "[::1]:9".parse().unwrap();
+        let list = vec![old[0], old[1], six];
+        assert_eq!(spread(list.clone(), 0), vec![old[0], old[1], six]);
+        assert_eq!(spread(list, 1), vec![old[1], old[0], six]);
+    }
+
+    #[tokio::test]
     async fn unreachable_is_certainly_not_sent() {
         let (e, _) = Endpoint::parse("h2c://127.0.0.1:1").unwrap();
         let lane = Lane::start("测试", e, 0, &Handle::current());

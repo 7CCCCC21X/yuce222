@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::cancel::sweep::Outcome;
 use crate::config::{keys, Config, Env, LiveMode};
-use crate::engine::{Engine, State};
+use crate::engine::{Adopting, Engine, State};
 use crate::network::pacer::Limits;
 use crate::order::book::Rid;
 use crate::order::pair::Phase;
@@ -175,6 +175,7 @@ impl Control {
             k.budget.set_limits(limits_of(&config));
         }
         let enabled = config.preopen.enabled;
+        let adopting = Adopting::begin(eng);
         let (_, changed) = eng.set_live(config);
         eng.lock().gate.winding = !enabled;
         if eng.closed.is_empty() {
@@ -185,6 +186,7 @@ impl Control {
             }
             eng.check_stops();
         }
+        drop(adopting);
         for b in [&eng.bells.cancel, &eng.bells.scan, &eng.bells.place, &eng.bells.account, &eng.bells.watch] {
             b.notify_one();
         }

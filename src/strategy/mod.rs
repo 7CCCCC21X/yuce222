@@ -62,17 +62,26 @@ pub fn differs(p: &Pair, s: &PreopenSettings, cal: &Calendar, now: i64) -> Diffe
 /// 档位表里插了一档、删了一档：价格份数没变、只是换了位置的更深档，把记录挪到新位置，排队位置不丢。
 /// 返回挪了几档。
 pub fn relevel(st: &mut State, s: &PreopenSettings, cal: &Calendar, now: i64) -> usize {
+    let rows: Vec<Rid> = st.book.active().filter(|(_, p)| new_place(p, s).is_some()).map(|x| x.0).collect();
+    relevel_these(st, s, cal, now, &rows)
+}
+
+/// 这一档在新档位表里换到了第几档；没换、找不到、不该动的返回 None。
+pub fn new_place(p: &Pair, s: &PreopenSettings) -> Option<usize> {
+    let card = p.card.filter(|_| p.phase == Phase::Active && p.level > 0 && !p.accounted && !p.slug.contains('@'))?;
+    let ladder = s.levels_for(card);
+    let fits = |i: usize| ladder.get(i).is_some_and(|l| l.price == p.price && l.size() == p.shares);
+    if fits(p.level as usize) {
+        return None;
+    }
+    (1..ladder.len()).find(|i| fits(*i))
+}
+
+/// 同上，只动这几条。换档只在一场里面发生，所以同一场的要一起给。
+pub fn relevel_these(st: &mut State, s: &PreopenSettings, cal: &Calendar, now: i64, rows: &[Rid]) -> usize {
     let mut moves: Vec<(Rid, String, u32)> = vec![];
-    for (id, p) in st.book.active() {
-        let Some(card) = p.card.filter(|_| p.level > 0 && !p.accounted && !p.slug.contains('@') && !st.placing.contains(&id)) else {
-            continue;
-        };
-        let ladder = s.levels_for(card);
-        let fits = |i: usize| ladder.get(i).is_some_and(|l| l.price == p.price && l.size() == p.shares);
-        if fits(p.level as usize) {
-            continue;
-        }
-        let Some(at) = (1..ladder.len()).find(|i| fits(*i)) else { continue };
+    for id in rows.iter().copied().filter(|id| !st.placing.contains(id)) {
+        let Some((p, at)) = st.book.get(id).and_then(|p| Some((p, new_place(p, s)?))) else { continue };
         let mut there = (**p).clone();
         there.level = at as u32;
         if differs(&there, s, cal, now) == Differ::Same {

@@ -6,6 +6,7 @@
 //!   listing    全部卡同时发布，量发现到双边挂上
 //!   pause N    约 N 张挂单一次全部撤掉，先不限额、再按官方限额
 //!   quiet S    挂满后静置 S 秒，看 CPU 和内存
+//!   locks N    约 N 张挂着时，抢账本那把锁最久要等多久：平时、改档位表、全部撤掉
 //!   ledger 文件   跑一小会儿，把账本存成文件（给原项目的代码读，验证能退回去）
 //!   soak S [倍速] [种子]   加速长跑 S 秒：随机成交、随机故障、中途杀进程，结束时逐单核对
 
@@ -97,12 +98,13 @@ fn main() {
             pause(n, true);
         }
         Some("quiet") => quiet(n as u64),
+        Some("locks") => locks(n),
         Some("ledger") => ledger(args.get(1).expect("写上文件名")),
         Some("soak") => {
             let num = |i: usize, d: u64| args.get(i).and_then(|x| x.parse().ok()).unwrap_or(d);
             soak(n as u64, num(2, 200) as f64, num(3, 1));
         }
-        _ => println!("场景：cancel N | sparse N | listing | pause N | quiet 秒 | soak 秒 [倍速] [种子]"),
+        _ => println!("场景：cancel N | sparse N | listing | pause N | quiet 秒 | locks N | soak 秒 [倍速] [种子]"),
     }
 }
 
@@ -314,6 +316,56 @@ fn quiet(secs: u64) {
         memory_mb(),
         r.eng().tasks_running()
     );
+}
+
+/// 另一个线程不停地去拿账本那把锁，量每次等多久：撤单线程要拿的就是它。
+fn locks(n: usize) {
+    let r = filled(n, utc(12, 0, 30), &[]);
+    let e = r.eng();
+    r.wait("快照", 30, || e.hold().is_none());
+    let probe = |name: &str, f: &dyn Fn()| {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (me, end) = (e.clone(), stop.clone());
+        let h = std::thread::spawn(move || {
+            let mut waits = vec![];
+            while !end.load(Ordering::Relaxed) {
+                let t = Instant::now();
+                drop(me.lock());
+                waits.push(t.elapsed().as_nanos() as f64 / 1e6);
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            waits.sort_by(f64::total_cmp);
+            waits
+        });
+        let t = Instant::now();
+        f();
+        stop.store(true, Ordering::Relaxed);
+        let w = h.join().unwrap();
+        let at = |q: f64| w[((w.len() - 1) as f64 * q) as usize];
+        println!(
+            "| {name} | {:.2} | {} | {:.4} | {:.3} | {:.3} | {:.3} |",
+            t.elapsed().as_secs_f64(),
+            w.len(),
+            at(0.5),
+            at(0.99),
+            at(0.999),
+            at(1.0)
+        );
+    };
+    println!(
+        "\n{} 张挂着，等锁的毫秒数：\n| 期间 | 秒 | 取锁次数 | P50 | P99 | P99.9 | 最大 |\n|---|--:|--:|--:|--:|--:|--:|",
+        r.sim.open().len()
+    );
+    probe("平时（扫描、快照、核对都在跑）", &|| std::thread::sleep(Duration::from_secs(12)));
+    let ladder: Vec<String> = e.live().config.preopen.levels.iter().skip(2).map(|l| format!("{}x{}", l.price.0, l.shares)).collect();
+    let change = [("PREOPEN_LEVELS".to_string(), Some(ladder.join(",")))].into();
+    probe("删掉第 2 档，后面的全部换档", &|| {
+        r.block(r.app().control.apply(&change, "压力测试")).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    });
+    probe("一次全部撤掉", &|| {
+        let _ = r.block(r.app().control.pause("压力测试"));
+    });
 }
 
 /// 写一份有挂着的、撤掉的、成交的、结清的账本。

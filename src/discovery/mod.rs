@@ -213,15 +213,21 @@ impl Inner {
     }
 
     /// 记下新发布：这张卡已发布到哪、比预计早晚多少。
-    fn note_listing(&mut self, card: CardId, start: i64, now: i64) {
+    /// 一场刚查到。`at`：它是什么时候发布的；补读旧场次、说不清时为 None。
+    fn note_listing(&mut self, card: CardId, start: i64, at: Option<i64>) {
         let known = self.listed.get(&card).copied().unwrap_or(0);
-        if known > 0 && start > known {
-            if let Some(at) = self.listed_at.insert(card, now) {
-                push(&mut self.deltas, now - (at + card.get().cycle_ms()));
-            }
+        if start <= known {
+            return;
         }
-        if start > known {
-            self.listed.insert(card, start);
+        self.listed.insert(card, start);
+        let Some(at) = at else {
+            self.listed_at.remove(&card);
+            return;
+        };
+        let cycle = card.get().cycle_ms();
+        // 只有紧挨着的两场才能比：中间缺了的、补读的不算
+        if let Some(before) = self.listed_at.insert(card, at).filter(|_| start - known == cycle) {
+            push(&mut self.deltas, at - (before + cycle));
         }
     }
 }
@@ -568,7 +574,8 @@ async fn chase(eng: Arc<Engine>, card: CardId, missed_ms: i64, stop: usize) {
 fn take(eng: &Arc<Engine>, card: CardId, start: i64, l: Arc<Listing>, read_ms: i64, read_at: Instant, miss_ms: i64) {
     {
         let mut d = eng.disc.inner.lock();
-        d.note_listing(card, start, read_ms);
+        let at = if l.published_ms > 0 { Some(l.published_ms.min(read_ms)) } else { (miss_ms > 0).then_some(read_ms) };
+        d.note_listing(card, start, at);
         d.keep(&l, read_ms);
     }
     offer(eng, card, l, read_ms, read_at, true, miss_ms);
@@ -602,7 +609,7 @@ fn wanted(eng: &Engine, live: &Live, card: CardId, slug: &str, start: i64) -> Ve
     let now = eng.now();
     let list = {
         let mut st = eng.lock();
-        if st.gate.card_stopped(card, start) || st.gate.card_held(card, start, now).is_some() || st.frozen_window(slug) {
+        if st.adopting > 0 || st.gate.card_stopped(card, start) || st.gate.card_held(card, start, now).is_some() || st.frozen_window(slug) {
             return vec![];
         }
         st.book.wanted_levels(slug, card, start, &live.config.preopen, now, |_| false).0
@@ -677,17 +684,16 @@ async fn known_pass(eng: Arc<Engine>) {
         }
         tokio::task::yield_now().await;
     }
-    {
-        let st = eng.lock();
-        for (id, p) in st.book.active() {
-            let near = p.start_ms - now <= 3_600_000;
-            let (Some(card), false) = (p.card, st.placing.contains(&id)) else { continue };
-            if now - p.meta_ms >= if near { REFRESH_MS } else { REFRESH_FAR_MS } {
-                let n = needs.entry(card).or_default();
-                (n.near, n.far) = (n.near || near, n.far || !near);
-                n.check.insert(p.market_id.clone(), (p.window.clone(), if p.v2 { Protocol::Predict } else { Protocol::Legacy }));
-            }
-        }
+    let old = eng.pick_working(|st, id, p| {
+        let near = p.start_ms - now <= 3_600_000;
+        let due = p.phase == Phase::Active && now - p.meta_ms >= if near { REFRESH_MS } else { REFRESH_FAR_MS };
+        (due && !st.placing.contains(&id)).then(|| (p.card, near, p.clone()))
+    });
+    for (card, near, p) in old {
+        let Some(card) = card else { continue };
+        let n = needs.entry(card).or_default();
+        (n.near, n.far) = (n.near || near, n.far || !near);
+        n.check.insert(p.market_id.clone(), (p.window.clone(), if p.v2 { Protocol::Predict } else { Protocol::Legacy }));
     }
     let mut single: Vec<(CardId, i64)> = vec![];
     let mut checks: Vec<(Arc<str>, Arc<str>, Protocol)> = vec![];
@@ -904,12 +910,17 @@ mod tests {
     #[test]
     fn listings_move_the_horizon() {
         let mut d = Inner::default();
-        d.note_listing(btc(), T, 1);
-        assert_eq!((d.listed[&btc()], d.listed_at.len()), (T, 0), "第一次见到的不算新发布");
-        d.note_listing(btc(), T + 300_000, 1_000);
-        d.note_listing(btc(), T + 600_000, 302_500);
-        assert_eq!((d.listed[&btc()], d.deltas.back()), (T + 600_000, Some(&1_500)));
-        d.note_listing(btc(), T, 400_000);
-        assert_eq!(d.listed[&btc()], T + 600_000);
+        // 启动时一口气补读的旧场次：不知道什么时候发布的，不能拿来算规律
+        d.note_listing(btc(), T, None);
+        d.note_listing(btc(), T + 300_000, None);
+        assert_eq!((d.listed[&btc()], d.listed_at.len(), d.deltas.len()), (T + 300_000, 0, 0));
+        d.note_listing(btc(), T + 600_000, Some(1_000));
+        d.note_listing(btc(), T + 900_000, Some(302_500));
+        assert_eq!((d.listed[&btc()], d.deltas.back()), (T + 900_000, Some(&1_500)));
+        d.note_listing(btc(), T, Some(400_000));
+        assert_eq!((d.listed[&btc()], d.listed_at[&btc()]), (T + 900_000, 302_500), "旧的场次不往回退");
+        // 中间缺了几场的不比
+        d.note_listing(btc(), T + 1_800_000, Some(900_000));
+        assert_eq!((d.deltas.len(), d.listed_at[&btc()]), (1, 900_000));
     }
 }

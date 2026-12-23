@@ -12,7 +12,7 @@ use crate::order::book::{Book, Rid};
 use crate::order::pair::{Pair, Phase};
 use crate::risk::{Pause, Trip};
 use crate::storage::{Loaded, Store};
-use crate::strategy::{differs, relevel, Differ};
+use crate::strategy::{differs, new_place, relevel_these, Differ};
 
 /// 一次接管处理了多少条。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,14 +63,24 @@ pub fn adopt(eng: &Arc<Engine>) -> Report {
     let mut report = Report::default();
     {
         let mut st = eng.lock();
-        report.moved = relevel(&mut st, &c.preopen, &c.calendar, eng.now());
         st.kept.clear();
         st.frozen.clear();
     }
-    let rows: Vec<(Rid, Arc<Pair>)> = {
-        let st = eng.lock();
-        st.book.working().filter(|(id, _)| !st.placing.contains(id)).map(|(id, p)| (id, p.clone())).collect()
-    };
+    // 换档：一场一场地换，每次只占一小会儿锁，不让到点的撤单等
+    let mut moving = eng.pick_working(|_, id, p| new_place(p, &c.preopen).map(|_| (p.window.clone(), id)));
+    moving.sort();
+    let mut from = 0;
+    for (i, (window, _)) in moving.iter().enumerate() {
+        let last = moving.get(i + 1).is_none_or(|next| next.0 != *window);
+        if last && (i + 1 - from >= 32 || i + 1 == moving.len()) {
+            let part: Vec<Rid> = moving[from..=i].iter().map(|x| x.1).collect();
+            from = i + 1;
+            let mut st = eng.lock();
+            report.moved += relevel_these(&mut st, &c.preopen, &c.calendar, eng.now(), &part);
+            parking_lot::MutexGuard::unlock_fair(st);
+        }
+    }
+    let rows: Vec<(Rid, Arc<Pair>)> = eng.pick_working(|st, id, p| (!st.placing.contains(&id)).then(|| (id, p.clone())));
     for part in rows.chunks(256) {
         // 判断在锁外做，写回时确认记录没变过
         let now = eng.now();
@@ -88,6 +98,7 @@ pub fn adopt(eng: &Arc<Engine>) -> Report {
             };
             apply(&mut st, &live, *id, verdict, &mut report);
         }
+        parking_lot::MutexGuard::unlock_fair(st);
     }
     for (_, p) in rows.iter().filter(|(_, p)| p.phase == Phase::Active) {
         if let Some(card) = p.card {
@@ -173,7 +184,7 @@ pub struct Impact {
 }
 
 pub fn impact(eng: &Engine, c: &crate::config::Config) -> Impact {
-    let rows: Vec<Arc<Pair>> = eng.lock().book.active().map(|x| x.1.clone()).collect();
+    let rows: Vec<Arc<Pair>> = eng.pick_working(|_, _, p| (p.phase == Phase::Active).then(|| p.clone()));
     let now = eng.now();
     let mut out = Impact::default();
     let stops = !crate::risk::trading_trouble(c, eng.wallet.maker_text()).is_empty() || !c.preopen.enabled;

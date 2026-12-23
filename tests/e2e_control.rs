@@ -88,6 +88,32 @@ fn placed_orders_can_stay_as_they_are() {
 }
 
 #[test]
+fn windows_kept_as_placed_never_get_another_level() {
+    // 已挂的保持原样：换了档位表以后，旧场次一档都不能加，连改设置那一瞬间也不行
+    let env = [("PREOPEN_KEEP_PLACED", "on"), ("PREOPEN_MARKETS", "btc5,eth5,bnb5"), ("PREOPEN_LEVELS", "48x10,47x10")];
+    let r = rig(5.0, &env);
+    r.wait("都挂上", 30, || r.sim.open().len() >= 3 * 4 * 6);
+    r.wait("没有正在发的", 20, || r.eng().queue.status().running == 0 && r.eng().queue.is_empty());
+    let count = |r: &Rig| {
+        let mut m = std::collections::BTreeMap::new();
+        r.sim.st.lock().orders.values().for_each(|o| *m.entry(o.market).or_insert(0) += 1);
+        m
+    };
+    let before = count(&r);
+    let c = r.app().control.clone();
+    for (price, ladder) in [("46", "45x10,44x10"), ("47", "46x20,45x20,44x20,43x20"), ("46", "44x30"), ("45", "44x10,43x10,42x10,41x10")] {
+        r.eng().bells.scan.notify_one(); // 正好在扫描的时候改
+        r.block(c.apply(&change(&[("PREOPEN_PRICE_CENTS", price), ("PREOPEN_LEVELS", ladder)]), "测试")).unwrap();
+        r.eng().bells.scan.notify_one();
+        r.pass(4_000);
+        let now = count(&r);
+        for (market, n) in &before {
+            assert_eq!(now[market], *n, "换成 {ladder} 以后，市场 {market} 多了单");
+        }
+    }
+}
+
+#[test]
 fn settings_survive_a_restart() {
     let mut r = rig(5.0, &[]);
     settled(&r, 1);
@@ -252,6 +278,26 @@ fn a_win_is_redeemed_once() {
     assert_eq!(r.sim.st.lock().sent_tx.len(), 1, "同一份持仓只领一次");
     let sum = r.eng().redeem.summary();
     assert_eq!(sum.counts.get("已领、Predict 仍列着"), Some(&1), "{sum:?}");
+}
+
+#[test]
+fn an_emergency_stop_also_stops_the_redeeming() {
+    let r = rig(60.0, &[("LIVE_AUTO_REDEEM", "on")]);
+    let s = slug(NOON + 10 * MIN);
+    r.wait("挂上", 20, || r.sim.open_on(&s).len() == 2);
+    r.sim.fill(&s, 1, 10);
+    let id = r.sim.st.lock().by_slug[&s];
+    r.until(NOON + 14 * MIN);
+    let said = r.block(r.app().control.emergency("测试"));
+    assert!(said.contains("紧急停止"), "{said}");
+    r.sim.resolve(&s, 1);
+    r.sim.st.lock().positions = vec![serde_json::json!({"amount": (10 * E18).to_string(), "market": {"id": id, "title": "一场"},
+        "outcome": {"indexSet": 1, "name": "Up", "onChainId": Sim::token(id, 1)}})];
+    r.wait("照常结算", 60, || r.pair(&s).is_some_and(|p| p.accounted));
+    r.pass(30 * MIN);
+    assert!(r.sim.st.lock().sent_tx.is_empty(), "紧急停止期间不发链上交易");
+    r.app().control.resume("测试", true).unwrap();
+    r.wait("恢复以后再领", 60, || r.sim.st.lock().sent_tx.len() == 1);
 }
 
 #[test]

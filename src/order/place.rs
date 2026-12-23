@@ -223,6 +223,8 @@ enum Done {
 enum Stop {
     /// 不用挂了。
     Finished,
+    /// 正在按新设置重新认领挂着的单，马上就好。
+    Soon,
     /// 暂停、快照、冷却、卡片暂停。
     Held,
     /// 钱不够。
@@ -416,6 +418,9 @@ fn record(live: &Live, c: &Candidate, l: &Listing, d: &Drafts, now: i64) -> Pair
 fn admit(eng: &Engine, st: &State, live: &Live, c: &Candidate) -> Result<u32, Stop> {
     let l = &c.listing;
     let (now, Some(card)) = (eng.now(), l.card) else { return Err(Stop::Finished) };
+    if st.adopting > 0 {
+        return Err(Stop::Soon);
+    }
     // 过了新挂截止就不用再等了；按旧档位表保持原样的场次不加档
     let late = l.start - now < live.config.preopen.timing(card, None).entry_cutoff() * 1000;
     let held = st.book.at(&c.key).is_some_and(|p| !st.book.supersedable(p, &live.config.preopen, now));
@@ -439,6 +444,7 @@ impl Engine {
         let now = self.now();
         match stop {
             Stop::Finished => Done::Finished,
+            Stop::Soon => Done::Again(20),
             Stop::Held => Done::Again(HOLD_RETRY_MS),
             Stop::Budget(why) => {
                 self.queue.0.lock().why.insert(c.key.clone(), why.clone());

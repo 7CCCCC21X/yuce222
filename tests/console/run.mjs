@@ -48,6 +48,12 @@ for (const name of pages) await check("页面 " + name, async () => {
   must(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "页面横向溢出");
   await page.screenshot({ path: `${shots}/电脑-${name}.png`, fullPage: true });
 });
+await check("延迟页有五个计数", async () => {
+  await open("latency");
+  const t = await text();
+  for (const x of ["撤单请求没成", "撤单换连接补发", "到期前没撤掉的单", "提前发出的撤单", "下单结果未知"]) must(t.includes(x), "少了 " + x);
+  must(!/提前发出的撤单 [1-9]/.test(t), "有提前撤的：" + t.slice(0, 200));
+});
 await check("总览每秒刷新", async () => {
   await open("overview");
   const a = await page.locator(".head .small").first().innerText();

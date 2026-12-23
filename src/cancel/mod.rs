@@ -37,6 +37,8 @@ pub const ANSWER: Duration = Duration::from_secs(4);
 const FAR_ANSWER: Duration = Duration::from_secs(12);
 /// 提前这么久把批次准备好。
 const PREPARE_MS: i64 = 2_000;
+/// 离到点只剩这么久时，撤单循环只等着发。
+const IMMINENT_MS: i64 = 100;
 /// 停止挂单时，离撤单时间还有这么久的可以分批慢慢撤。
 const CALM_MS: i64 = 60_000;
 /// 没有别的事时，多久看一遍。
@@ -277,9 +279,9 @@ fn after(eng: &Arc<Engine>, rows: &[Rid], out: &Outcome, count: bool) {
         if mute > SINGLES_MAX { out.failed.iter().chain(&out.unanswered).map(String::as_str).collect() } else { HashSet::new() };
     let many = out.removed.len() + out.noop.len() + out.missed() + out.unanswered.len() > BULK_MIN;
     let mut look = vec![];
-    {
+    for part in rows.chunks(128) {
         let mut st = eng.lock();
-        for id in rows {
+        for id in part {
             st.asking.remove(id);
             let mut held = false;
             st.book.edit(*id, |p| {
@@ -307,6 +309,7 @@ fn after(eng: &Arc<Engine>, rows: &[Rid], out: &Outcome, count: bool) {
                 look.push(*id);
             }
         }
+        parking_lot::MutexGuard::unlock_fair(st);
     }
     if let Some(e) = out.errors.last() {
         eng.note_error(format!("撤单：{e}"));
@@ -885,12 +888,16 @@ pub async fn run(eng: Arc<Engine>) {
     while !eng.finished() {
         let now = eng.now();
         eng.pulse.cancel.store(now, Ordering::Relaxed);
-        turn(&eng, seen);
-        seen = now;
-        eng.sweeps.refresh(now);
-        if now - reserved_at >= 1_000 {
-            reserved_at = now;
-            reserve(&eng, now);
+        // 马上到点、批次也备好了：别的事都等发完再做，免得正好占着手
+        let imminent = ready.as_ref().is_some_and(|x| (0..IMMINENT_MS).contains(&(x.at - now)) && x.rev == rev.load(Ordering::Acquire));
+        if !imminent {
+            turn(&eng, seen);
+            seen = now;
+            eng.sweeps.refresh(now);
+            if now - reserved_at >= 1_000 {
+                reserved_at = now;
+                reserve(&eng, now);
+            }
         }
         // 已经过点还在账上的（下单请求还没应答完）由下单那一路收尾，这里只看之后的
         let (cancel_at, retry_at) = {
