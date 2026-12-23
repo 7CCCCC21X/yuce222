@@ -581,11 +581,14 @@ impl Engine {
         async move { rx.await.unwrap_or_default() }
     }
 
-    /// 没有编号、可能还挂着的单数。
-    pub fn unknown_orders(&self) -> usize {
+    /// 没有编号、可能还挂着的单数：（下单结果未知的, 这一刻还在发送、应答没回来的）。
+    pub fn unknown_orders(&self) -> (usize, usize) {
         let now = self.now();
         let count = |p: &Pair| p.legs().filter(|(_, l)| l.nameless()).count();
-        self.pick_working(|_, _, p| (p.phase != Phase::Closed && now < p.rest_until()).then(|| count(p))).iter().sum()
+        let found = self.pick_working(|st, id, p| {
+            (p.phase != Phase::Closed && now < p.rest_until()).then(|| if st.placing.contains(&id) { (0, count(p)) } else { (count(p), 0) })
+        });
+        found.iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
     }
 }
 

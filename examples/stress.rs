@@ -199,7 +199,7 @@ fn listing(spare: bool) {
         e.push(("PREOPEN_API_KEY", "key-of-one-app".into()));
         e.push(("PREOPEN_API_KEYS", "key-of-another-app".into()));
     }
-    let mut r = Rig::prepare(Opts { at: utc(9, 57, 30), speed: 1.0, lag_ms: 5_000, ahead_min: 360, env: e });
+    let mut r = Rig::prepare(Opts { at: utc(9, 58, 45), speed: 1.0, lag_ms: 5_000, ahead_min: 360, env: e });
     *r.sim.limits.lock() = LOOSE;
     r.sim.latency_us.store(2_000, Ordering::Relaxed);
     r.start();

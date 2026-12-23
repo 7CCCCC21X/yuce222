@@ -251,7 +251,10 @@ impl Control {
         if !out.unanswered.is_empty() {
             parts.push(format!("⚠️ {} 张结果未知（应答里没有它们），自动接着撤", out.unanswered.len()));
         }
-        let unknown = self.eng.unknown_orders();
+        let (unknown, sending) = self.eng.unknown_orders();
+        if sending > 0 {
+            parts.push(format!("{sending} 张正在发送或排队，排队的不再发，发出去的应答一到就撤"));
+        }
         if unknown > 0 {
             parts.push(format!("⚠️ 另有 {unknown} 张下单结果未知、没有订单号的，按哈希接着核对"));
         }
