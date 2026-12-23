@@ -156,6 +156,14 @@ impl Rig {
         let Some(app) = &self.app else { return "程序没有在运行".into() };
         let e = &app.eng;
         let mut out = format!("模拟时间 {}\n", preopen::util::time::stamp(e.now(), true));
+        {
+            let st = e.lock();
+            let g = &st.gate;
+            out += &format!(
+                "快照：{} 张在列、第 {} 份、{} 页、每 {} 毫秒一次、失败“{}”；交易所上 {} 张\n",
+                g.listed.len(), g.snap.done, g.snap.pages, g.snap.every_ms, g.snap.failed, self.sim.open().len()
+            );
+        }
         out += &format!(
             "为什么不挂：{:?}\n最近：{:?}\n发现：{:?}\n排队：{:?}\n",
             e.hold(),

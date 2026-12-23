@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,6 +70,8 @@ pub enum Fault {
     Slow(i64),
     /// 断开连接。
     Cut,
+    /// 撤单：嘴上说撤掉了，其实没撤。
+    Lie,
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +108,8 @@ pub struct State {
     pub limited: usize,
     /// 不认识系列接口（模拟旧版接口）。
     pub no_series: bool,
+    /// 撤不掉的订单号：请求里带着它就整批被拒。
+    pub poison: Vec<String>,
 }
 
 pub struct Sim {
@@ -123,6 +127,11 @@ pub struct Sim {
     next: AtomicU64,
     pub now_serving: AtomicUsize,
     pub busiest: AtomicUsize,
+    /// 断网：已有连接全断，新连接一连上就断。
+    pub down: AtomicBool,
+    kick: tokio::sync::Notify,
+    /// 链节点每次应答前等多久（现实毫秒）。
+    pub chain_slow_ms: AtomicU64,
 }
 
 fn kind_of(method: &str, path: &str) -> &'static str {
@@ -170,16 +179,22 @@ impl Sim {
             next: AtomicU64::new(1000),
             now_serving: AtomicUsize::new(0),
             busiest: AtomicUsize::new(0),
+            down: false.into(),
+            kick: Default::default(),
+            chain_slow_ms: 0.into(),
         });
         let s = sim.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((io, _)) = api.accept().await else { return };
+                if s.down.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let _ = io.set_nodelay(true);
                 let s = s.clone();
                 tokio::spawn(async move {
                     let cut = Arc::new(tokio::sync::Notify::new());
-                    let c = cut.clone();
+                    let (c, all) = (cut.clone(), s.clone());
                     let service = hyper::service::service_fn(move |r: Request<Incoming>| {
                         let (s, c) = (s.clone(), c.clone());
                         async move { s.serve(r, c).await }
@@ -187,7 +202,7 @@ impl Sim {
                     let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                         .max_concurrent_streams(2000)
                         .serve_connection(TokioIo::new(io), service);
-                    tokio::select! { _ = conn => {}, _ = cut.notified() => {} }
+                    tokio::select! { _ = conn => {}, _ = cut.notified() => {}, _ = all.kick.notified() => {} }
                 });
             }
         });
@@ -202,6 +217,7 @@ impl Sim {
                         async move {
                             let body = r.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
                             let ask: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                            tokio::time::sleep(Duration::from_millis(s.chain_slow_ms.load(Ordering::Relaxed))).await;
                             let out = json!({"jsonrpc": "2.0", "id": ask["id"], "result": s.chain(&ask)}).to_string();
                             Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(out))))
                         }
@@ -226,6 +242,13 @@ impl Sim {
     /// 只对某一场的下单动手脚。
     pub fn fault_on(&self, slug: &str, f: Fault, times: usize) {
         self.st.lock().faults.entry("place").or_default().extend(std::iter::repeat_n((slug.to_string(), f), times));
+    }
+    /// 断网 / 恢复。
+    pub fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::Relaxed);
+        if down {
+            self.kick.notify_waiters();
+        }
     }
     pub fn clear_faults(&self) {
         self.st.lock().faults.clear();
@@ -394,7 +417,13 @@ impl Sim {
                     self.clock.sleep_ms(ms).await;
                 }
                 lost = f == Some(Fault::Lost);
-                self.handle(kind, &path, &body, signed)
+                if f == Some(Fault::Lie) {
+                    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let ids = v.pointer("/data/ids").or_else(|| v.get("ids")).cloned().unwrap_or(json!([]));
+                    Reply(200, json!({"success": true, "removed": ids, "noop": []}))
+                } else {
+                    self.handle(kind, &path, &body, signed)
+                }
             }
         };
         let ids = match kind {
@@ -539,6 +568,9 @@ impl Sim {
                     .collect();
                 if list.is_empty() || list.len() > 100 {
                     return no(400, "bad_request");
+                }
+                if list.iter().any(|id| st.poison.contains(id)) {
+                    return no(400, "remove_orders_failed");
                 }
                 let by_hash = kind == "remove-hash";
                 if by_hash && list.iter().any(|h| !st.orders.contains_key(&h.to_lowercase())) {
