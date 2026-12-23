@@ -102,8 +102,8 @@ pub struct Audit {
     pub pnl: f64,
     /// 撤单确认比计划晚的毫秒数（模拟时间），从小到大。
     pub late: Vec<i64>,
-    /// 等到签名到期都没撤掉的。
-    pub expired: usize,
+    /// 等到签名到期都没撤掉的：（哪一场哪一档, 计划撤单时刻）。
+    pub expired: Vec<(String, i64)>,
     pub wrong: Vec<String>,
 }
 
@@ -114,7 +114,7 @@ pub fn audit(r: &Rig) -> Audit {
 /// `calm`：到这个时刻为止没有人暂停、停止过，撤单只会是按计划的，所以还要查有没有提前撤的。
 pub fn audit_calm(r: &Rig, calm: i64) -> Audit {
     let now = r.clock.now_ms();
-    let mut out = Audit { orders: 0, filled: 0, settled: 0, pnl: 0.0, late: vec![], expired: 0, wrong: vec![] };
+    let mut out = Audit { orders: 0, filled: 0, settled: 0, pnl: 0.0, late: vec![], expired: vec![], wrong: vec![] };
     if let Err(e) = r.eng().lock().book.audit() {
         out.wrong.push(format!("账本索引：{e}"));
     }
@@ -151,7 +151,7 @@ pub fn audit_calm(r: &Rig, calm: i64) -> Audit {
             out.wrong.push(format!("{} 过了撤单时间还挂着", p.slug));
         }
         if o.status == "EXPIRED" {
-            out.expired += 1;
+            out.expired.push((format!("{} {}（{}）", p.slug, side.word(), p.reason), p.cancel_ms));
         }
         if o.removed_ms > 0 && o.removed_ms >= p.cancel_ms {
             out.late.push(o.removed_ms - p.cancel_ms);

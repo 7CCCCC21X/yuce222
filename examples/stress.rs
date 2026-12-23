@@ -414,6 +414,7 @@ fn soak(secs: u64, speed: f64, seed: u64) {
     let mut life = Life::new(seed, 2, 150);
     let began = Instant::now();
     let (mut crashes, mut early) = (0, 0.0);
+    let mut down: Vec<(i64, i64)> = vec![];
     while began.elapsed() < Duration::from_secs(secs) {
         life.step(&r.sim);
         std::thread::sleep(Duration::from_millis(40));
@@ -423,8 +424,11 @@ fn soak(secs: u64, speed: f64, seed: u64) {
             if crashes == 1 {
                 early = memory_mb();
             }
+            let from = r.clock.now_ms();
             r.crash();
             r.start();
+            r.wait("重启后读到第一份快照", 30, || r.eng().lock().gate.snap.done > 0);
+            down.push((from, r.clock.now_ms()));
         }
     }
     let grown = memory_mb();
@@ -453,14 +457,45 @@ fn soak(secs: u64, speed: f64, seed: u64) {
         life.faults,
         r.eng().panics()
     );
+    // 到期都没撤成的：正赶上进程被杀的（到期前十秒到重启完成），和别的
+    let (killed, other): (Vec<_>, Vec<_>) =
+        a.expired.iter().partition(|(_, t)| down.iter().any(|(from, to)| *t + 10_000 >= *from && *t <= *to));
     println!(
-        "  到点撤掉 {} 张，交易所确认比计划晚：中位 {}、P99 {}、最大 {} 毫秒（模拟时间，含加速放大）；等到签名到期的 {} 张",
+        "  到点撤掉 {} 张，交易所确认比计划晚：中位 {}、P99 {}、最大 {} 毫秒（模拟时间，含加速放大）",
         a.late.len(),
         late(0.5),
         late(0.99),
-        late(1.0),
-        a.expired
+        late(1.0)
     );
+    let took: Vec<i64> = down.iter().map(|(a, b)| (b - a) / 1000).collect();
+    println!("  等到签名到期的 {} 张，其中 {} 张正赶上进程被杀（三次重启各用了 {took:?} 秒模拟时间）", a.expired.len(), killed.len());
+    // 没赶上的每一刻：交易所那边收到了什么、碰上了哪些故障
+    let mut moments: Vec<i64> = other.iter().map(|x| x.1).collect();
+    moments.sort_unstable();
+    moments.dedup();
+    for at in moments {
+        let st = r.sim.st.lock();
+        let near = |t: i64| (-500..11_000).contains(&(t - at));
+        let struck: Vec<String> = st
+            .struck
+            .iter()
+            .filter(|x| near(x.0) && x.1.starts_with("remove"))
+            .map(|x| format!("+{:.1} {:?}", (x.0 - at) as f64 / 1e3, x.2))
+            .collect();
+        let asked: Vec<String> = st
+            .seen
+            .iter()
+            .filter(|x| near(x.at_us / 1000) && x.kind.starts_with("remove"))
+            .map(|x| format!("+{:.1} {}张 {}", (x.at_us / 1000 - at) as f64 / 1e3, x.ids, x.status))
+            .collect();
+        println!(
+            "    {} 没赶上 {} 张。撤单请求碰上的故障：{}。有应答的撤单请求：{}",
+            preopen::util::time::hms(at),
+            other.iter().filter(|x| x.1 == at).count(),
+            struck.join("、"),
+            asked.join("、")
+        );
+    }
     println!("  结清 {} 张，盈亏 {:.2}（和交易所记录一致）；没结清 {} 档；内存里的记录 {} 条；内存 {early:.0} → {grown:.0} MB（含模拟交易所的全部历史单）；任务 {} 个", a.settled, a.pnl, r.pairs().iter().filter(|p| !p.accounted).count(), r.pairs().len(), r.eng().tasks_running());
     if a.wrong.is_empty() {
         println!("  逐单核对：没有不一致");

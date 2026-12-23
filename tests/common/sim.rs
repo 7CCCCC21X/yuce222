@@ -92,6 +92,8 @@ pub struct State {
     pub by_id: HashMap<String, String>,
     /// 请求类别 → （只对哪一场的下单, 怎么坏）。
     pub faults: HashMap<&'static str, VecDeque<(String, Fault)>>,
+    /// 用掉的故障：什么时候、哪类请求、什么故障。
+    pub struck: Vec<(i64, &'static str, Fault)>,
     pub seen: Vec<Seen>,
     /// 同一个哈希收到第二次。
     pub duplicates: usize,
@@ -491,6 +493,9 @@ impl Sim {
             let list = st.faults.entry(kind).or_default();
             let at = list.iter().position(|(on, _)| on.is_empty() || *on == slug);
             let fault = at.and_then(|i| list.remove(i)).map(|x| x.1);
+            if let Some(f) = &fault {
+                st.struck.push((at_us / 1000, kind, f.clone()));
+            }
             let admit = self.admit(&mut st, kind, &key);
             (fault, admit)
         };

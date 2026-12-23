@@ -36,6 +36,8 @@ const LAGS: usize = 40;
 const LEARN_MAX_MS: i64 = 600_000;
 /// 比学到的最长延迟还晚这么多，当作这一场不发了，改成慢慢问。
 const GIVE_UP_MS: i64 = 900_000;
+/// 相邻两场的发布时刻和一个周期差在这以内，算准点。
+const BEAT_MS: i64 = 1_500;
 const PROBE_LATE_MS: i64 = 30_000;
 /// 这么久等不到下一场，就往后多看几十场：可能只是中间缺了一段。每次隔这么久。
 const GAP_MS: i64 = 300_000;
@@ -84,8 +86,6 @@ struct Inner {
     lags: BTreeMap<i64, Lags>,
     /// 迟迟等不到下一场的卡，最近一次往后多看是什么时候。
     gap_at: HashMap<CardId, i64>,
-    /// 实际发布时刻和按周期预计的差。
-    deltas: VecDeque<i64>,
     probes: HashMap<(i64, i64), Probe>,
     missed: HashMap<String, i64>,
     skipped: HashMap<String, (i64, String)>,
@@ -108,6 +108,8 @@ struct Lags {
     seen: VecDeque<i64>,
     /// 学到哪一场了：同一场只学一次。
     upto: i64,
+    /// 紧挨着的两场，发布时刻相隔多久、比一个周期多多少。
+    beats: VecDeque<i64>,
 }
 
 type Reading = Arc<OnceCell<Result<Arc<Listing>, ApiError>>>;
@@ -184,15 +186,21 @@ impl Inner {
             let overdue = since > learned.map_or(0, |(.., max)| max) + GIVE_UP_MS;
             return if overdue { (PROBE_LATE_MS, Class::Low) } else { (PROBE_MS.min(poll_ms), Class::Normal) };
         }
-        if let Some((min, _, max)) = learned {
-            let (from, to) = (min - 1_500, (max + 1_500).min(min + FOCUS_SPAN_MS));
-            if (from..=to).contains(&since) {
-                // 窗口里剩下的次数拿六成摊到这几秒
-                let budget = left.map_or(60, |l| (l * 6 / 10).max(1));
-                return ((FOCUS_SPAN_MS / budget).clamp(FOCUS_MS, SPRINT_MS), Class::Fresh);
-            }
+        let by_lag = learned.is_some_and(|(min, _, max)| (min - 1_500..=(max + 1_500).min(min + FOCUS_SPAN_MS)).contains(&since));
+        if by_lag || self.on_beat(now, cards, cycle) {
+            // 窗口里剩下的次数拿六成摊到这几秒
+            let budget = left.map_or(60, |l| (l * 6 / 10).max(1));
+            return ((FOCUS_SPAN_MS / budget).clamp(FOCUS_MS, SPRINT_MS), Class::Fresh);
         }
         (SPRINT_MS, Class::Fresh)
+    }
+
+    /// 照上一场的发布时刻加一个周期，下一场马上就到点；最近几场有不准点的就不凭它（还没有记录时先信一次）。
+    /// 设置里的提前时间和交易所实际提前多久发布对不上时，靠这个对准。
+    fn on_beat(&self, now: i64, cards: &[CardId], cycle: i64) -> bool {
+        let steady = |l: &Lags| l.beats.iter().rev().take(5).all(|d| d.abs() <= BEAT_MS);
+        self.lags.get(&cycle).is_none_or(steady)
+            && cards.iter().any(|c| self.listed_at.get(c).is_some_and(|at| (-1_000..=3_000).contains(&(now - at - cycle))))
     }
 
     fn note_skip(&mut self, slug: &str, now: i64, why: String) {
@@ -227,7 +235,7 @@ impl Inner {
         let cycle = card.get().cycle_ms();
         // 只有紧挨着的两场才能比：中间缺了的、补读的不算
         if let Some(before) = self.listed_at.insert(card, at).filter(|_| start - known == cycle) {
-            push(&mut self.deltas, at - (before + cycle));
+            push(&mut self.lags.entry(cycle).or_default().beats, at - (before + cycle));
         }
     }
 }
@@ -311,7 +319,7 @@ impl Discovery {
         let d = self.inner.lock();
         let lag = d.lag(None);
         let s = |v: i64| v as f64 / 1000.0;
-        let mut deltas: Vec<i64> = d.deltas.iter().copied().collect();
+        let mut deltas: Vec<i64> = d.lags.values().flat_map(|l| l.beats.iter().copied()).collect();
         deltas.sort_unstable();
         ScanStatus {
             note: d.note.clone(),
@@ -651,7 +659,10 @@ fn gaps(eng: &Engine, live: &Live) -> Vec<CardId> {
     let ahead = |c: CardId| live.config.preopen.timing(c, None).ahead_min * 60_000;
     let mut out: Vec<(i64, CardId)> = vec![];
     for (card, start) in firsts {
-        let late = now - (start - ahead(card)) > GAP_MS + d.lag(Some(card.get().cycle_ms())).map_or(0, |l| l.2);
+        // 该发布的时刻：进入范围之后，也要离上一场发布过了一个周期（交易所提前多久发布不一定和设置一样）
+        let cycle = card.get().cycle_ms();
+        let due = (start - ahead(card) + d.lag(Some(cycle)).map_or(0, |l| l.2)).max(d.listed_at.get(&card).map_or(0, |at| at + cycle));
+        let late = now - due > GAP_MS;
         let last = d.gap_at.get(&card).copied().unwrap_or(0);
         if late && now - last >= GAP_MS {
             out.push((last, card));
@@ -922,19 +933,40 @@ mod tests {
     }
 
     #[test]
+    fn listings_on_the_beat_are_met_on_time() {
+        // 交易所只提前两小时发布，设置里却是一天：进入范围到发布隔了二十多个小时，学不到，只能照着上一场对准
+        let hour = CardId::of_key("BTC-1H").unwrap();
+        let mut d = Inner::default();
+        let ask = |d: &Inner, now: i64| d.pace(now, &[hour], now - 79_200_000, 5_000, Some(4_000));
+        d.note_listing(hour, T - 3_600_000, Some(T - 10_800_000));
+        assert_eq!(ask(&d, T - 7_200_000 + 200), (FOCUS_MS, Class::Fresh), "只见过一场，也先照它试一次");
+        for (i, late) in [0, 20, -300, 40].into_iter().enumerate() {
+            d.note_listing(hour, T + i as i64 * 3_600_000, Some(T + i as i64 * 3_600_000 - 7_200_000 + late));
+        }
+        let next = d.listed_at[&hour] + 3_600_000;
+        assert_eq!(ask(&d, next - 60_000), (PROBE_LATE_MS, Class::Low), "没到点时慢慢问");
+        assert_eq!(ask(&d, next - 10_000), (SPRINT_MS, Class::Fresh));
+        assert_eq!(ask(&d, next - 500), (FOCUS_MS, Class::Fresh), "到点前后最密");
+        assert_eq!(ask(&d, next + 5_000), (SPRINT_MS, Class::Fresh));
+        // 不准点的不凭它加密
+        d.note_listing(hour, T + 4 * 3_600_000, Some(next + 9_000));
+        assert_eq!(ask(&d, next + 9_000 + 3_600_000), (SPRINT_MS, Class::Fresh));
+    }
+
+    #[test]
     fn listings_move_the_horizon() {
         let mut d = Inner::default();
         // 启动时一口气补读的旧场次：不知道什么时候发布的，不能拿来算规律
         d.note_listing(btc(), T, None);
         d.note_listing(btc(), T + 300_000, None);
-        assert_eq!((d.listed[&btc()], d.listed_at.len(), d.deltas.len()), (T + 300_000, 0, 0));
+        assert_eq!((d.listed[&btc()], d.listed_at.len(), d.lags.len()), (T + 300_000, 0, 0));
         d.note_listing(btc(), T + 600_000, Some(1_000));
         d.note_listing(btc(), T + 900_000, Some(302_500));
-        assert_eq!((d.listed[&btc()], d.deltas.back()), (T + 900_000, Some(&1_500)));
+        assert_eq!((d.listed[&btc()], d.lags[&300_000].beats.back()), (T + 900_000, Some(&1_500)));
         d.note_listing(btc(), T, Some(400_000));
         assert_eq!((d.listed[&btc()], d.listed_at[&btc()]), (T + 900_000, 302_500), "旧的场次不往回退");
         // 中间缺了几场的不比
         d.note_listing(btc(), T + 1_800_000, Some(900_000));
-        assert_eq!((d.deltas.len(), d.listed_at[&btc()]), (1, 900_000));
+        assert_eq!((d.lags[&300_000].beats.len(), d.listed_at[&btc()]), (1, 900_000));
     }
 }

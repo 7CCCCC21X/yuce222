@@ -362,3 +362,27 @@ fn a_dead_network_comes_back() {
     assert!(r.sim.orders_on(&s).iter().all(|o| o.status == "CANCELLED"));
     r.wait("快照恢复", 20, || r.eng().lock().gate.snap.failed.is_empty());
 }
+
+#[test]
+fn a_refused_cancel_is_asked_again_every_second() {
+    let (r, plan) = staggered(1.0, 9_000);
+    // 对方连着三次说“太频繁”，又没说要等多久
+    r.sim.fault_removing(&plan[0].0, Fault::Status(429, "too_many_requests"), 3);
+    r.wait("第一场撤掉", 9, || r.sim.open_on(&plan[0].0).is_empty());
+    let tries: Vec<i64> = r.sim.seen("remove").iter().map(|x| x.at_us / 1000 - plan[0].1).collect();
+    let late = r.sim.orders_on(&plan[0].0)[0].removed_ms - plan[0].1;
+    assert!((2_800..3_600).contains(&late), "每次歇一秒，第四次就成：{late} 毫秒，各次 {tries:?}");
+}
+
+#[test]
+fn listings_are_met_on_time_whatever_the_horizon() {
+    // 设置提前 60 分钟，交易所只提前 30 分钟发布：照着上一场的节拍对准，不用等半秒一次的探测
+    let mut r =
+        Rig::prepare(Opts { at: NOON - 14_000, speed: 1.0, lag_ms: 0, ahead_min: 30, env: env(&[("PREOPEN_AHEAD_MINUTES", "60")]) });
+    r.start();
+    let next = slug(NOON + 30 * MIN);
+    r.wait("前面的都挂上", 10, || r.sim.open().len() >= 8);
+    r.wait("准点发布的那场挂上", 18, || r.sim.open_on(&next).len() == 2);
+    let late = r.sim.orders_on(&next).iter().map(|o| o.placed_ms - NOON).max().unwrap();
+    assert!((0..350).contains(&late), "发布后 {late} 毫秒才挂上");
+}
