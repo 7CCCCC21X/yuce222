@@ -43,6 +43,7 @@ pub const USAGE: &str = "用法：predict-preopen [--env 文件] <命令>\n\
   backups                   列出已有的备份\n\
   verify <文件>             检查一份账本或备份是否完整\n\
   restore <备份文件>        用备份换掉账本（程序必须已停止；现有账本先另存一份；恢复后是暂停状态）\n\
+  handback                  做一份给旧机器人用的账本副本（退回旧机器人时用；现有账本不变）\n\
   approve <standard|yield|predict>  人工确认后给交易所授权（会发链上交易、花 gas）\n\
   version                   版本号";
 
@@ -588,6 +589,29 @@ pub fn backup_now(env: &Env, tag: &str) -> Done {
     Ok(())
 }
 
+/// 给旧机器人用的账本副本：结清七天后移进历史表的成交放回原处，旧程序的复盘和停机线才看得全。
+pub fn handback(env: &Env) -> Done {
+    let c = Config::load(env);
+    if c.dry_run {
+        return Err("现在是模拟运行，账本里都是假单，不能给旧机器人用。退回时先别改 DRY_RUN".into());
+    }
+    let path = backup(&open_ledger(&c.db)?, &c.backup_dir, &stem_of(&c.db), Clock::system().now_ms(), "back-to-python")?;
+    let moved = (|| {
+        let mut db = Connection::open(&path)?;
+        let t = db.transaction()?;
+        let has: bool = t.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='history'", [], |r| r.get(0))?;
+        let n = if has { t.execute("INSERT OR IGNORE INTO pairs SELECT slug, body FROM history", [])? } else { 0 };
+        t.execute_batch("DROP TABLE IF EXISTS history; DELETE FROM settings WHERE key='web_sessions';")?;
+        t.commit()?;
+        Ok::<_, rusqlite::Error>(n)
+    })()
+    .map_err(|e| format!("{} 整理不了：{e}", path.display()))?;
+    let rows = verify(&path)?;
+    println!("{}", path.display());
+    println!("共 {rows} 条记录，其中 {moved} 条是从历史表放回来的。拷给旧机器人之前先确认本程序已经停了。");
+    Ok(())
+}
+
 pub fn verify_file(path: &Path) -> Done {
     let n = verify(path)?;
     let (rows, odd) = records(&open_ledger(path)?)?;
@@ -725,6 +749,31 @@ mod tests {
         assert_eq!((e["A"].as_str(), e["B"].as_str(), e["C"].as_str(), e["D"].as_str()), ("1", "x y", "#z", ""));
         std::fs::write(&p, "坏的一行\n").unwrap();
         assert!(read_env_file(&p).unwrap_err().contains("第 1 行"));
+    }
+
+    #[test]
+    fn a_copy_for_the_old_robot_has_everything_in_one_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = Env::new();
+        env.insert("DATA_DIR".into(), dir.path().display().to_string());
+        assert!(handback(&env).unwrap_err().contains("模拟运行"));
+        env.insert("DRY_RUN".into(), "false".into());
+        let db = Config::load(&env).db;
+        let (store, _) = Store::open(&db, crate::config::DbSync::Full, Clock::system(), Arc::default()).unwrap();
+        let rows: Vec<Arc<Pair>> = (0..4)
+            .map(|i| Arc::new(sample(&format!("btc-updown-5m-{}", 1_798_048_800 + i * 300), 1_798_048_800_000 + i * 300_000)))
+            .collect();
+        rows.iter().for_each(|p| store.put(p.clone()));
+        store.retire(vec![], rows[..3].to_vec());
+        store.flush().blocking_recv().unwrap().unwrap();
+        drop(store);
+        handback(&env).unwrap();
+        let copy = list(&Config::load(&env).backup_dir, &stem_of(&db)).remove(0);
+        assert!(copy.to_string_lossy().contains("back-to-python"));
+        let c = open_ledger(&copy).unwrap();
+        assert_eq!(records(&c).unwrap().0.len(), 4, "历史放回来了");
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='history'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(verify(&db).unwrap(), 1, "正在用的账本没变");
     }
 
     #[test]

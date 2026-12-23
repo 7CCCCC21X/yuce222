@@ -202,6 +202,7 @@ fn main() -> ExitCode {
             "migrate" => cli::migrate(&env, &need(1, "旧账本的路径")?, arg(2).as_deref(), rehearse),
             "backup" => cli::backup_now(&env, args.get(1).map_or("manual", String::as_str)),
             "backups" => cli::list_backups(&env),
+            "handback" => cli::handback(&env),
             "restore" => cli::restore(&env, &need(1, "备份文件")?),
             "probe-ledger" => cli::probe_ledger(&env),
             "approve" => cli::approve(&env, args.get(1).map_or("", String::as_str)),
