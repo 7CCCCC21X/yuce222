@@ -156,6 +156,7 @@ fn a_crash_loses_nothing() {
     let (o, s, start) = one(&[("PREOPEN_LEVELS", "48x10")]);
     let mut r = Rig::new(o);
     r.wait("两档都挂上", 20, || r.pairs().iter().filter(|p| *p.window == s && p.placed_ms > 0).count() == 2);
+    r.wait("落盘", 10, || r.eng().store.backlog() == 0); // 还没落盘就崩溃的另有测试：重启后撤掉核对
     let before: Vec<_> = r.sim.open_on(&s).iter().map(|o| o.hash.clone()).collect();
     r.sim.fill(&s, 2, 3);
     r.crash();

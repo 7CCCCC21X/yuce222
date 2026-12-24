@@ -332,11 +332,11 @@ pub fn hash_password() -> Done {
 
 /// 单子的盐对得上预挂程序的算法。
 fn by_preopen(wallet: &Wallet, r: &OrderRow) -> bool {
-    let (Ok(want), true) = (r.salt.parse::<u64>(), r.bid && r.amount > 0 && r.expires > 0 && r.amount % WEI as u128 == 0) else {
+    let (Ok(want), true) = (r.salt.parse::<u64>(), r.bid && r.amount > 0 && r.expires > 0 && r.amount.is_multiple_of(WEI as u128)) else {
         return false;
     };
     let shares = r.amount / WEI as u128;
-    if r.stake % shares != 0 || (r.stake / shares) % CENT_WEI as u128 != 0 || r.stake / shares >= WEI as u128 {
+    if !r.stake.is_multiple_of(shares) || !(r.stake / shares).is_multiple_of(CENT_WEI as u128) || r.stake / shares >= WEI as u128 {
         return false;
     }
     let (price, text) = (Cents((r.stake / shares / CENT_WEI as u128) as u8), shares.to_string());

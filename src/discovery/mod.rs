@@ -63,6 +63,9 @@ const REFRESH_MS: i64 = 30_000;
 const REFRESH_FAR_MS: i64 = 900_000;
 /// 一张卡两次整页读之间至少隔这么久。
 const ROUNDS_GAP_MS: i64 = 15_000;
+/// 落后超过这么多场就整页读，不逐场追。
+const CATCH_UP: usize = 8;
+const CATCH_UP_GAP_MS: i64 = 600_000;
 /// 公开这么久还没被探测那一路接走的，系列接口读到时直接接。
 const MISSED_MS: i64 = 30_000;
 
@@ -563,7 +566,28 @@ fn since_publish(eng: &Engine, published_ms: i64, missed_us: i64) -> i64 {
 /// 沿着一张卡往后读，直到连续 `stop` 场没发布。
 async fn chase(eng: Arc<Engine>, card: CardId, missed_ms: i64, stop: usize) {
     let live = eng.live();
-    let known = eng.disc.listed(card);
+    let mut known = eng.disc.listed(card);
+    // 差得多（第一次启动、停了很久）：先用系列接口一次读一百场，不要一场一场问，把读取额度留给探测
+    let behind = |known: i64| eng.disc.windows(&eng, &live).into_iter().filter(|(c, s)| *c == card && *s > known).count();
+    let usable = live.config.series_scan && {
+        let d = eng.disc.inner.lock();
+        // 交易所本来就没有提前那么久发布时，会一直“落后”：隔一阵才整页读一次
+        d.no_series.get(&card).is_none_or(|t| eng.now() >= *t) && d.rounds_at.get(&card).is_none_or(|x| eng.now() - x.1 > CATCH_UP_GAP_MS)
+    };
+    if usable && behind(known) > CATCH_UP {
+        match rounds(&eng, card, true).await {
+            Ok(true) => known = eng.disc.listed(card),
+            Ok(false) => drop(eng.disc.inner.lock().no_series.insert(card, eng.now() + 3_600_000)),
+            Err(e) if e.unprocessed() => {
+                eng.disc.inner.lock().note = format!("{} 的系列没读到：{e}", card.get().label);
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("{} 的系列接口读不了（{e}），10 分钟内改为逐场读", card.get().label);
+                eng.disc.inner.lock().no_series.insert(card, eng.now() + 600_000);
+            }
+        }
+    }
     let ahead: Vec<i64> = eng.disc.windows(&eng, &live).into_iter().filter(|(c, s)| *c == card && *s > known).map(|x| x.1).collect();
     let mut misses = 0;
     for start in ahead {

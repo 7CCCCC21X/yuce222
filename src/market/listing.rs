@@ -262,7 +262,7 @@ pub fn resolution(m: &Value) -> Option<Resolution> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use serde_json::json;
 
@@ -270,6 +270,12 @@ mod tests {
         json!({"id": 5508191, "conditionId": "0x0004", "status": "REGISTERED", "tradingStatus": "OPEN", "question": "Bitcoin Up or Down",
                "feeRateBps": 200, "makerFeeBps": 0, "isNegRisk": false, "isYieldBearing": true, "createdAt": "2026-12-23T15:00:05.585Z",
                "outcomes": [{"indexSet": 2, "name": "Down", "onChainId": "33"}, {"indexSet": 1, "name": "Up", "onChainId": "32"}]})
+    }
+
+    /// 给别的模块的测试用：一场什么都齐全的市场。
+    pub fn plain(slug: &str) -> Listing {
+        let body = json!({"success": true, "data": {"slug": slug, "protocol": "LEGACY", "markets": [market()]}}).to_string();
+        parse_category(body.as_bytes(), slug).unwrap().unwrap()
     }
 
     #[test]

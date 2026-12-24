@@ -261,7 +261,7 @@ impl Card {
             CardKind::Hourly => {
                 let at = et_clock(start);
                 let (y, m, d) = at.date.parts();
-                let hour = if at.hour % 12 == 0 { 12 } else { at.hour % 12 };
+                let hour = if at.hour.is_multiple_of(12) { 12 } else { at.hour % 12 };
                 format!("{}-up-or-down-{}-{d}-{y}-{hour}{}-et", self.stem, MONTHS[m as usize - 1], if at.hour < 12 { "am" } else { "pm" })
             }
             CardKind::Daily => {

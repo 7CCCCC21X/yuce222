@@ -96,7 +96,7 @@ impl Web {
     pub async fn pump(self: Arc<Self>) {
         let mut n = 0u32;
         while !self.eng().stopping() {
-            if n % 2 == 0 {
+            if n.is_multiple_of(2) {
                 self.probe.sample(self.data_dir().as_path());
             }
             n = n.wrapping_add(1);

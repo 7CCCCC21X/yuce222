@@ -35,7 +35,7 @@ const FRESH_MS: i64 = 15_000;
 /// 离开场还远的，十分钟内的也可以用。
 const REUSE_MS: i64 = 600_000;
 const NEAR_MS: i64 = 1_800_000;
-/// 新发布场次的第一档排在一切之前。
+/// 发布时抓到的场次排在积压前面。
 const FRESH_FIRST: i64 = 10_000_000_000_000;
 /// 新发布场次更深的档让第一档先走这么久。
 const FRESH_DEEP_WAIT_MS: i64 = 3_000;
@@ -63,8 +63,9 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// 排队的先后，和原项目一样：发布时抓到的在积压前面，然后开场近的在前，同一场里浅的档在前。
     fn rank(&self) -> i64 {
-        self.listing.start + if self.fresh && self.level == 0 { -FRESH_FIRST } else { self.level as i64 }
+        self.listing.start - if self.fresh { FRESH_FIRST } else { 0 } + self.level as i64
     }
     fn shares(&self) -> Shares {
         Shares::whole(self.shares as u64)
@@ -147,7 +148,7 @@ impl Queue {
         q.why.clear();
     }
 
-    /// 取下一个可以开始的；没有时返回最近一个停放到点的时刻。
+    /// 取下一个可以开始的，按 [`Candidate::rank`] 的先后；没有时返回最近一个停放到点的时刻。
     fn next(&self, now: i64, limit: usize) -> Result<Candidate, Option<i64>> {
         let mut q = self.0.lock();
         while let Some(e) = q.parked.first_entry().filter(|e| e.key().0 <= now) {
@@ -234,9 +235,12 @@ enum Stop {
 }
 
 impl Engine {
-    /// 收下一档候选。刚发布的第一档不排队，马上开始。
+    /// 收下一档候选。刚发布的第一档不排队，马上开始；启动时补读的按先后排队。
     pub fn enqueue(self: &Arc<Self>, c: Candidate) {
-        let now_first = c.fresh && c.level == 0;
+        // 真是刚发布的：上一次查还没有，或者交易所写着刚公开。启动时补读的不算
+        let new = c.miss_ms > 0 || c.listing.published_ms > 0 && self.now() - c.listing.published_ms <= FRESH_GAP_MS;
+        // 现在整个不挂（比如刚启动、快照还没读到）的话也去排队：放开时按先后来，不能让后读到的抢了先
+        let now_first = new && c.fresh && c.level == 0 && self.hold().is_none();
         {
             let mut q = self.queue.0.lock();
             if !q.keys.insert(c.key.clone()) {
@@ -283,8 +287,17 @@ impl Engine {
     }
 }
 
+/// 等钱、等条件的候选约在同一刻一起醒（每 5 秒一次），醒来按先后轮：空出来的钱给最近的场次，而不是谁碰巧先醒。
+/// 返回离那一刻还有多久；`wait`：至少先等这么久。
+fn next_round(now: i64, wait: i64) -> i64 {
+    ((now + wait).div_euclid(HOLD_RETRY_MS) + 1) * HOLD_RETRY_MS - now
+}
+
 /// 排队候选的派发循环。
 pub async fn run(eng: Arc<Engine>) {
+    let mut looked = 0u32;
+    // 这一轮里已经有排在前面的因为钱不够被拒：（第几轮, 每边多少钱起, 原因）。钱在轮到一半时空出来，也留到下一轮从头给
+    let mut short: Option<(i64, Usd, String)> = None;
     while !eng.stopping() {
         // 暂停挂单时不取：取出来也只能放回去
         if eng.hold().is_some() {
@@ -293,7 +306,35 @@ pub async fn run(eng: Arc<Engine>) {
         }
         let now = eng.now();
         match eng.queue.next(now, eng.place_workers()) {
-            Ok(c) => eng.start(c, false),
+            Ok(c) => {
+                // 先在这里一个一个按顺序看能不能挂：等钱的可能有几千个，不必每个都起一个任务，也不会互相抢先
+                let live = eng.live();
+                let mut stop = if c.epoch == live.epoch { admit(&eng, &eng.lock(), &live, &c).err() } else { None };
+                let (round, side) = (now.div_euclid(HOLD_RETRY_MS), c.side_usd());
+                let earlier = short.as_ref().filter(|x| x.0 == round);
+                match &stop {
+                    Some(Stop::Finished) => {}
+                    Some(Stop::Budget(why)) if earlier.is_none_or(|x| side < x.1) => short = Some((round, side, why.clone())),
+                    _ => {
+                        if let Some(x) = earlier.filter(|x| side >= x.1) {
+                            stop = Some(Stop::Budget(x.2.clone()));
+                        }
+                    }
+                }
+                match stop {
+                    None => eng.start(c, false),
+                    Some(stop) => {
+                        let mut slot = Slot { eng: eng.clone(), key: c.key.clone(), fresh_lane: false, again: None };
+                        if let Done::Again(ms) = eng.put_off(&c, stop) {
+                            slot.again = Some((c, now + ms));
+                        }
+                    }
+                }
+                looked = looked.wrapping_add(1);
+                if looked.is_multiple_of(32) {
+                    tokio::task::yield_now().await;
+                }
+            }
             Err(at) => eng.ring_or(&eng.bells.place, at.map_or(1_000, |t| (t - now).clamp(1, 1_000))).await,
         }
     }
@@ -445,18 +486,18 @@ impl Engine {
         match stop {
             Stop::Finished => Done::Finished,
             Stop::Soon => Done::Again(20),
-            Stop::Held => Done::Again(HOLD_RETRY_MS),
+            Stop::Held => Done::Again(next_round(now, 0)),
             Stop::Budget(why) => {
                 self.queue.0.lock().why.insert(c.key.clone(), why.clone());
                 self.latest.lock().budget = Some((now, why));
-                Done::Again(HOLD_RETRY_MS)
+                Done::Again(next_round(now, 0))
             }
             Stop::Room(why) => {
                 let name = c.listing.card.map(|k| k.get().window_name(c.listing.start)).unwrap_or_default();
                 let mut q = self.queue.0.lock();
                 q.why.insert(c.key.clone(), why.clone());
                 q.room.insert(c.key.clone(), (now, why, name));
-                Done::Again(BALANCE_RETRY_MS)
+                Done::Again(next_round(now, BALANCE_RETRY_MS))
             }
         }
     }
@@ -741,6 +782,37 @@ mod tests {
 
     fn err(kind: ErrKind, status: u16, text: &str) -> Result<(Placed, Trip), ApiError> {
         Err(ApiError { status, ..ApiError::new(kind, text) })
+    }
+
+    #[test]
+    fn the_queue_goes_as_the_original_does() {
+        let base = 1_798_048_800_000i64;
+        let of = |minutes: i64, level: u32, fresh: bool| {
+            let slug = format!("btc-updown-5m-{}", base / 1000 + minutes * 60);
+            let listing = crate::market::listing::tests::plain(&slug);
+            Candidate {
+                key: format!("{slug}#{level}"),
+                level,
+                price: Cents(49),
+                shares: 10,
+                listing: Arc::new(listing),
+                read_ms: 0,
+                read_at: Instant::now(),
+                fresh,
+                miss_ms: 0,
+                epoch: 0,
+            }
+        };
+        // 发布时抓到的（深档也算）在积压前面；然后近的在前；同一场里浅的在前
+        let mut list = [of(5, 0, false), of(1440, 0, true), of(10, 1, true), of(10, 0, true), of(5, 1, false), of(60, 2, true)];
+        list.sort_by_key(|c| c.rank());
+        let order: Vec<(i64, u32, bool)> = list.iter().map(|c| ((c.listing.start - base) / 60_000, c.level, c.fresh)).collect();
+        assert_eq!(order, [(10, 0, true), (10, 1, true), (60, 2, true), (1440, 0, true), (5, 0, false), (5, 1, false)]);
+        // 等钱的都约在同一刻醒
+        let wake: Vec<i64> = [1, 1_234, 4_999].map(|ms| base + ms + next_round(base + ms, 0)).to_vec();
+        assert_eq!(wake, [base + 5_000; 3]);
+        assert_eq!(next_round(base, 0), 5_000);
+        assert!((60_000..=65_000).contains(&next_round(base + 777, BALANCE_RETRY_MS)));
     }
 
     #[test]

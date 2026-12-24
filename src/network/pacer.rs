@@ -39,6 +39,8 @@ const MINUTE_US: i64 = 60_000_000;
 const BURST_PER_SECOND: i64 = 40;
 /// 官方每分钟 Trading 上限，应答里从没写过限额时按它算。
 const OFFICIAL_TRADING: i64 = 500;
+/// 官方每分钟读取次数，新旧 App 里小的那个。
+const OFFICIAL_GENERAL: i64 = 240;
 /// 一次最多睡这么久就重新看一遍：额度、冷却、别人让出来的次数随时会变。
 const LOOK_AGAIN_US: i64 = 150_000;
 
@@ -486,6 +488,21 @@ impl Budget {
                         return Err(LOOK_AGAIN_US);
                     }
                 }
+            }
+        }
+        if w != Which::Trade {
+            // 读取也不能把官方窗口用光：碰一次 429，新挂也得跟着停。越不急的停得越早，剩下的留给探测新场次
+            let known = b.left(now).zip(b.window).map(|(left, (limit, _, reset, _))| (left, limit, reset));
+            let (left, limit, reset) =
+                known.unwrap_or_else(|| (OFFICIAL_GENERAL - b.since(now - MINUTE_US) as i64, OFFICIAL_GENERAL, i64::MAX));
+            let margin = match class {
+                Class::Urgent => 0,
+                Class::Fresh => limit / 50 + 2,
+                Class::Normal => limit / 12,
+                Class::Low => limit / 5,
+            };
+            if left <= margin && now < reset {
+                return Err((reset - now).saturating_add(50_000).min(if known.is_some() { MINUTE_US } else { LOOK_AGAIN_US }));
             }
         }
         if b.per_min <= 0.0 {
@@ -945,6 +962,25 @@ mod tests {
         }
         b.note_answer_to(Group::OrderRead, 200, &window(500, 400, 30), first);
         assert_eq!(b.trade.lock().left(b.clock.now_us()), Some(370));
+    }
+
+    #[test]
+    fn reads_never_use_up_the_official_window() {
+        // 节拍设成不限，只看官方窗口这一道
+        let free = Limits { trading: 0, general: 0, auto: false, base: 0, others: 0 };
+        let b = Budget::new(Clock::simulated(1_798_048_800_000, 1.0), free);
+        b.repace();
+        b.note_answer(Group::Category, 200, &window(250, 249, 50));
+        let drain = |class: Class| (0..400).take_while(|_| b.try_take(Which::Read, Group::Category, class).is_ok()).count();
+        // 剩 50 次时不急的先停，剩 20 次时一般的停，探测新场次的用到剩 7 次
+        let got = [Class::Low, Class::Normal, Class::Fresh].map(drain);
+        assert!((195..=200).contains(&got[0]) && (28..=31).contains(&got[1]) && (12..=15).contains(&got[2]), "{got:?}");
+        assert!(b.try_take(Which::Read, Group::Category, Class::Fresh).unwrap_err() > 1_000_000, "等官方窗口重置");
+        // 应答里从没写过限额：按官方文档的数字守
+        let b = Budget::new(Clock::simulated(1_798_048_800_000, 1.0), free);
+        b.repace();
+        let n = (0..400).take_while(|_| b.try_take(Which::Read, Group::Category, Class::Fresh).is_ok()).count();
+        assert!((225..=240).contains(&n), "{n}");
     }
 
     #[test]

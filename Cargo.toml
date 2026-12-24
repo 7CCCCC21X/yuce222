@@ -2,7 +2,7 @@
 name = "predict-preopen"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Predict.fun 开盘前双边预挂机器人（独立 Rust 版）"
 license = "UNLICENSED"
 publish = false

@@ -516,7 +516,7 @@ fn a_crash_in_the_middle_of_placing_leaves_nothing_unattended() {
     let odd = |r: &Rig| r.pairs().iter().filter(|p| p.reason.contains("中途出错")).cloned().collect::<Vec<_>>();
     assert_eq!(odd(&r).len(), 1, "留着记录、交给撤单循环核对");
     assert!(odd(&r)[0].legs().all(|(_, l)| l.state == LegState::Unknown));
-    assert!(r.eng().notes.recent(10).iter().any(|n| n.text.contains("崩溃")));
+    r.wait("有提醒", 5, || r.eng().notes.recent(10).iter().any(|n| n.text.contains("崩溃")));
     // 别的场次照挂；这一场等签名过期后确认从未下成
     let (had, slug) = (r.pairs().len(), odd(&r)[0].slug.clone());
     r.wait("接着挂别的", 30, || r.pairs().len() > had + 1);

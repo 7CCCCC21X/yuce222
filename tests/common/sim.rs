@@ -881,7 +881,7 @@ fn preopen_question(card: CardId, start: i64) -> String {
         ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let clock = |ms: i64| {
         let w = et_clock(ms);
-        let h = if w.hour % 12 == 0 { 12 } else { w.hour % 12 };
+        let h = if w.hour.is_multiple_of(12) { 12 } else { w.hour % 12 };
         (h, w.minute, if w.hour < 12 { "AM" } else { "PM" })
     };
     let c = card.get();

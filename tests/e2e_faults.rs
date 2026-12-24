@@ -325,7 +325,7 @@ fn an_order_the_ledger_gave_up_on_is_taken_back() {
         });
     }
     r.wait("认出来并撤掉", 30, || r.sim.orders_on(&s).iter().filter(|o| o.status == "CANCELLED").count() >= 2);
-    assert!(r.eng().notes.recent(20).iter().any(|n| n.text.contains("却还挂着")));
+    r.wait("有提醒", 5, || r.eng().notes.recent(20).iter().any(|n| n.text.contains("却还挂着")));
     r.pass(10_000);
     assert!(r.sim.open_on(&s).len() <= 2, "最多只剩重新挂的那一对");
 }
@@ -405,4 +405,23 @@ fn a_list_without_states_is_not_a_reason_to_withdraw() {
     r.wait("这一场挂着", 20, || r.sim.open_on(&s).len() == 2);
     r.sim.set_market(&s, "PAUSED", "OPEN");
     r.wait("撤掉", 60, || r.sim.open_on(&s).is_empty());
+}
+
+#[test]
+fn freed_money_goes_to_the_nearest_windows() {
+    // 资金只够 6 场，后面一整天的场次都在等钱：空出来的钱要给最近的几场，不能被很久以后的场次占住
+    let e = env(&[("PREOPEN_MAX_OPEN_USD", "60"), ("PREOPEN_AHEAD_MINUTES", "1440")]);
+    let r = Rig::new(Opts { at: NOON + 10_000, speed: 60.0, lag_ms: 3_000, ahead_min: 1440, env: e });
+    r.wait("钱挂满了，其余等着", 30, || r.sim.open().len() == 12 && r.eng().queue.status().parked > 200);
+    let farthest =
+        |r: &Rig| r.pairs().iter().filter(|p| p.phase == Phase::Active).map(|p| (p.start_ms - r.clock.now_ms()) / MIN).max().unwrap_or(0);
+    // 同时处理 4 个候选（和原项目一样），所以拿到钱的是排在最前的几场之一：最近 6 场是 5～30 分钟后
+    let limit = 30 + 4 * 5 + 5;
+    assert!(farthest(&r) <= limit, "刚启动时 {} 分钟后的场次占着钱", farthest(&r));
+    // 一小时里陆续有场次到点撤掉、钱空出来
+    for i in 1..=12 {
+        r.until(NOON + (i * 5 + 3) * MIN);
+        let far = farthest(&r);
+        assert!(far <= limit, "第 {i} 次：{far} 分钟后的场次占着钱");
+    }
 }

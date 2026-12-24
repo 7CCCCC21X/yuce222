@@ -223,7 +223,7 @@ fn a_removal_that_did_not_take_is_done_again() {
     let (mut r, s, _) = one(60.0, &[("PREOPEN_CANCEL_SECONDS", "240"), ("PREOPEN_ENTRY_SECONDS", "300")]);
     r.start();
     r.wait("挂上", 10, || placed(&r, &s));
-    r.sim.fault("remove", Fault::Lie, 1);
+    r.sim.fault_removing(&s, Fault::Lie, 1);
     r.wait("以为撤掉了", 30, || r.pair(&s).is_some_and(|p| p.legs().all(|(_, l)| l.state == LegState::Removed)));
     assert_eq!(r.sim.open_on(&s).len(), 2);
     r.wait("发现没撤掉，又撤了一次", 30, || r.sim.open_on(&s).is_empty());
@@ -272,6 +272,8 @@ fn new_protocol_orders_survive_a_restart() {
     r.sim.st.lock().v2_cards = vec![CardId::of_key("BTC-5M").unwrap()];
     r.start();
     r.wait("挂上", 10, || placed(&r, &s));
+    // 等“已挂上”落盘再杀：还没落盘的，重启后会当成没发完，撤掉核对（另有测试）
+    r.wait("落盘", 10, || r.eng().store.backlog() == 0);
     let before: Vec<String> = r.sim.open_on(&s).iter().map(|o| o.hash.clone()).collect();
     r.crash();
     r.start();
@@ -385,4 +387,49 @@ fn listings_are_met_on_time_whatever_the_horizon() {
     r.wait("准点发布的那场挂上", 18, || r.sim.open_on(&next).len() == 2);
     let late = r.sim.orders_on(&next).iter().map(|o| o.placed_ms - NOON).max().unwrap();
     assert!((0..350).contains(&late), "发布后 {late} 毫秒才挂上");
+}
+
+#[test]
+fn a_new_listing_goes_ahead_of_the_backlog() {
+    // 刚启动时几百场要补挂，按官方限额要好几分钟：这期间新发布的场次不能排在后面
+    let mut r = Rig::prepare(Opts {
+        at: NOON + 4 * MIN + 20_000,
+        speed: 4.0,
+        lag_ms: 3_000,
+        ahead_min: 1440,
+        env: env(&[("PREOPEN_AHEAD_MINUTES", "1440"), ("PREOPEN_MARKETS", "btc5,eth5,bnb5")]),
+    });
+    *r.sim.limits.lock() = (500, 250, 40);
+    r.start();
+    let listed = NOON + 5 * MIN + 3_000;
+    let new = slug(NOON + 5 * MIN + 1440 * MIN);
+    r.wait("新发布的挂上", 30, || r.sim.open_on(&new).len() == 2);
+    let late = r.sim.orders_on(&new).iter().map(|o| o.placed_ms - listed).max().unwrap();
+    let waiting = 3 * 285 - r.pairs().len() as i64;
+    assert!((0..4_000).contains(&late), "发布后 {late} 毫秒才挂上，还有 {waiting} 场积压");
+    assert!(waiting > 200, "这时积压还多着：{waiting}");
+}
+
+#[test]
+fn a_cold_start_stays_inside_the_limits() {
+    // 第一次启动，三张卡一整天八百多场要读、要挂。系列接口能用、不能用两种情况，都不许碰到一次 429
+    for no_series in [false, true] {
+        let mut r = Rig::prepare(Opts {
+            at: NOON + 40_000,
+            speed: 10.0,
+            lag_ms: 3_000,
+            ahead_min: 1440,
+            env: env(&[("PREOPEN_AHEAD_MINUTES", "1440"), ("PREOPEN_MARKETS", "btc5,eth5,bnb5")]),
+        });
+        *r.sim.limits.lock() = (500, 250, 40);
+        r.sim.st.lock().no_series = no_series;
+        r.start();
+        r.pass(170_000);
+        // 加速十倍时，机器一卡就会把两秒的下单挤进一秒，碰到每秒上限：那只歇一秒，不算。别的一次都不许有
+        let limited: Vec<&str> = r.sim.st.lock().seen.iter().filter(|x| x.status == 429 && x.kind != "place").map(|x| x.kind).collect();
+        let (reads, placed) = (r.sim.seen("category").len(), r.sim.orders().len());
+        assert!(limited.is_empty(), "系列接口不能用={no_series}：读场次 {reads} 次、挂单 {placed} 张，被限流的 {limited:?}");
+        assert!(placed > 700, "系列接口不能用={no_series}：三分钟只挂了 {placed} 张，读场次 {reads} 次");
+        assert!(no_series || reads < 400, "一次读一百场，不逐场问（逐场要八百多次）：{reads}");
+    }
 }
