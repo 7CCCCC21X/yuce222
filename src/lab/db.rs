@@ -229,6 +229,8 @@ impl LabDb {
                 c.last_insert_rowid()
             }
         };
+        // 记下每次开始的时刻：没在跑的时候错过了什么、晚做了什么，事后对得上
+        c.execute("INSERT INTO links VALUES (?1,'start',0,?2)", params![now, node])?;
         let mut rounds = vec![];
         let mut q = c.prepare("SELECT start, run, body FROM active ORDER BY start")?;
         let mut rows = q.query([])?;
@@ -640,7 +642,11 @@ mod tests {
         assert!(db.failing().is_none() && db.keep(&r));
         assert_eq!(db.held.load(Ordering::Relaxed), 0, "写完了名额要还回去");
         let c = crate::storage::backup::open(db.path()).unwrap();
-        assert_eq!(c.query_row("SELECT COUNT(*) FROM links", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "恢复后补上，不丢也不重");
+        assert_eq!(
+            c.query_row("SELECT COUNT(*) FROM links WHERE kind='price'", [], |r| r.get::<_, i64>(0)).unwrap(),
+            1,
+            "恢复后补上，不丢也不重"
+        );
         let copy = crate::storage::backup::backup_of(&c, dir.path(), "lab", T, "", "runs").unwrap();
         assert!(copy.exists());
         db.close();

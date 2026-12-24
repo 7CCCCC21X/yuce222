@@ -218,7 +218,7 @@ mod tests {
         rt.block_on(db.flush()).unwrap();
         let c = crate::storage::backup::open(db.path()).unwrap();
         let rows: Vec<(i64, i64)> = c
-            .prepare("SELECT at, ms FROM links")
+            .prepare("SELECT at, ms FROM links WHERE kind='price'")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()

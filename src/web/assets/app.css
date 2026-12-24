@@ -74,6 +74,7 @@ th:last-child,td:last-child{padding-right:0}
 
 /* 控件 */
 .btn{border:1px solid var(--line);background:var(--raise);border-radius:var(--r-s);padding:7px 13px;cursor:pointer;white-space:nowrap}
+a.btn{color:inherit}
 .btn:hover{border-color:var(--ink-3)}
 .btn.main-btn{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
 .btn.danger{background:var(--bad-wash);border-color:#6b2a30;color:var(--bad-ink)}

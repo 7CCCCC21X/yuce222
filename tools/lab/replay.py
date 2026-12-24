@@ -152,6 +152,7 @@ def main():
     started, ended, node, rules = db.execute("SELECT started, ended, node, rules FROM runs WHERE id=?", [run]).fetchone()
     rules = json.loads(rules)
     print(f"第 {run} 轮 {node}　{day(started)} 起　规则 {json.dumps(rules, ensure_ascii=False)}")
+    starts = [at for at, in db.execute("SELECT at FROM links WHERE kind='start' ORDER BY at")]     # 程序每次开始的时刻
     avg = Averages(db.execute("SELECT second, close FROM prices ORDER BY second"))
     bad, seen = [], collections.Counter()
     wrong = lambda start, what: bad.append(f"{start}：{what}")
@@ -210,9 +211,14 @@ def main():
                 sides[o["side"]] += int(o["shares"])
                 left = start - o["sent"]
                 late = o["pulled"] and start - o["pulled"]
+                due = start - (20_000 if g == "A" else 60_000)
+                # 该撤的时候程序没在跑，一起来就补撤的，不算晚
+                back = any(due < at <= o["pulled"] < at + 6_000 for at in starts)
                 if left < 180_000 - (1_000 if o["lead"] else 0) or g != "A" and left > 301_000:
                     wrong(start, f"{g}/{scene} 在开场前 {left} 毫秒发了新单")
-                if late and not (-1 < (20_000 if g == "A" else 60_000) - late < 3_000):
+                if late and back:
+                    seen["重启后补撤"] += 1
+                elif late and not (-1 < o["pulled"] - due < 3_000):
                     wrong(start, f"{g}/{scene} 开场前 {late} 毫秒才撤")
                 if not late and sum(f[1] for f in fills) < int(o["shares"]):
                     seen["没撤的单"] += 1

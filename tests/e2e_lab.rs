@@ -43,7 +43,7 @@ fn the_groups_run_side_by_side_without_a_single_order() {
     let p = &b.push;
     assert_eq!((p.plain.load(Ordering::Relaxed), p.unanswered.load(Ordering::Relaxed)), (0, 0));
     assert!(p.sent.load(Ordering::Relaxed) > 200 && p.most.load(Ordering::Relaxed) <= 3 && p.connects.load(Ordering::Relaxed) == 2);
-    assert_eq!(b.count("SELECT COUNT(*) FROM links"), 0);
+    assert_eq!(b.count("SELECT COUNT(*) FROM links WHERE kind <> 'start'"), 0);
     // 成绩页、文字版、导出都出得来
     let page = preopen::lab::view::page(&b.r.eng(), 0);
     assert_eq!(page["past"]["groups"].as_array().unwrap().len(), 4);
@@ -75,7 +75,7 @@ fn lost_feeds_stop_new_orders_and_come_back() {
     assert_eq!(row("A2").0.len(), 2);
     // 断线记下了：两路各一次，都断了两分多钟
     let c = b.db();
-    let mut q = c.prepare("SELECT kind, ms FROM links ORDER BY kind").unwrap();
+    let mut q = c.prepare("SELECT kind, ms FROM links WHERE kind <> 'start' ORDER BY kind").unwrap();
     let drops: Vec<(String, i64)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect();
     assert_eq!(drops.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["book", "price"], "{drops:?}");
     assert!(drops.iter().all(|d| (140_000..200_000).contains(&d.1)), "{drops:?}");
@@ -360,4 +360,22 @@ fn a_market_nobody_has_quoted_yet_has_an_empty_book() {
     let st = s.st.lock();
     let twin = st.rounds[&start].stake(Group::Twin, Scene::Strict);
     assert!(twin.orders.len() == 2 && twin.orders.iter().all(|o| o.ahead == 0) && twin.note.is_empty(), "{twin:?}");
+}
+
+#[test]
+fn a_cancel_missed_while_down_is_sent_right_after_the_restart() {
+    let mut b = Bench::new(40.0, &[("LAB_SHARES", "900"), ("LAB_MAX_RISK_USD", "5000"), ("LAB_A_MAX_RISK_USD", "50000")]);
+    let start = NOON + 10 * M;
+    b.run_to(start - 63_000);
+    b.r.crash();
+    b.run_to(start - 45_000);
+    b.r.start();
+    b.run_to(start + 12 * M);
+    b.settle();
+    let (o, _) = b.orders("A2", "strict")[&start].clone();
+    assert!(o.iter().any(|x| x.pulled > start - 45_000 && x.pulled < start - 30_000), "起来以后马上补撤：{o:?}");
+    let said = b.recheck();
+    assert!(said.contains("重启后补撤"), "{said}");
+    b.against_the_floor();
+    b.no_orders();
 }

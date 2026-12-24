@@ -497,12 +497,12 @@ function labTwo() {
     if (S.page === "lab") paint();
   };
   const pick = h("input", { type: "file", accept: ".sqlite3", hidden: true, "aria-label": "另一台的对比文件", onchange: send });
-  return [h("p", { className: "muted" }, "两台机器各跑一份，用 LAB_NODE 起不同的名字。跑一天以后，在另一台的这一页下载对比文件，再到这台传上来：同一条币安秒线、同一次盘口更新，谁先收到、差多少。"),
+  return h("div", { className: "stack" }, h("p", { className: "muted" }, "两台机器各跑一份，用 LAB_NODE 起不同的名字。跑一天以后，在另一台的这一页下载对比文件，再到这台传上来：同一条币安秒线、同一次盘口更新，谁先收到、差多少。"),
     S.me.admin ? h("div", { className: "row" }, h("a", { className: "btn", href: "/api/lab/file?what=compare" }, "下载这台的对比文件"), h("button", { className: "btn", disabled: !!two.busy, onclick: () => pick.click() }, two.busy ? "正在比…" : "传上另一台的来比"), pick, h("a", { className: "btn", href: "/api/lab/file?what=all" }, "下载全部记录")) : h("p", { className: "small dim" }, "下载和比较要用管理员账号。"),
-    two.bad && [h("div", { className: "gap-y" }), h("div", { className: "note bad" }, two.bad)],
-    r && [h("div", { className: "gap-y" }), table(["同一条消息", ">两边都收到", `>${r.first} 减 ${r.second}：P50`, ">P95", ">P99", `>${r.first} 先到`], r.pairs.map(x => h("tr", {}, td(x.name), tdr(count(x.count)), ...(x.count ? [tdr(num(x.p50)), tdr(num(x.p95)), tdr(num(x.p99)), tdr((x.ahead * 100).toFixed(1) + "%")] : [h("td", { colSpan: 4, className: "small dim" }, "没有两边都收到的：看看两台是不是同时在跑")])))),
+    two.bad && h("div", { className: "note bad" }, two.bad),
+    r && [table(["同一条消息", ">两边都收到", `>${r.first} 减 ${r.second}：P50`, ">P95", ">P99", `>${r.first} 先到`], r.pairs.map(x => h("tr", {}, td(x.name), tdr(count(x.count)), ...(x.count ? [tdr(num(x.p50)), tdr(num(x.p95)), tdr(num(x.p99)), tdr((x.ahead * 100).toFixed(1) + "%")] : [h("td", { colSpan: 4, className: "small dim" }, "没有两边都收到的：看看两台是不是同时在跑")])))),
       h("p", { className: "small dim" }, `单位毫秒，负数 = ${r.first} 先收到。两台机器的时钟误差也算在里面，先把两边校准。`),
-      table(["机器", "数据", ">条数", ">P50", ">P95", ">P99", ">断线"], r.sides.map(x => h("tr", {}, td(x.node), td(x.name), tdr(count(x.count)), tdr(x.p50.toFixed(1)), tdr(x.p95.toFixed(1)), tdr(x.p99.toFixed(1)), tdr(x.drops ? `${x.drops} 次，共 ${span(x.down_ms / 1000)}` : "没有"))))]];
+      table(["机器", "数据", ">条数", ">P50", ">P95", ">P99", ">断线"], r.sides.map(x => h("tr", {}, td(x.node), td(x.name), tdr(count(x.count)), tdr(x.p50.toFixed(1)), tdr(x.p95.toFixed(1)), tdr(x.p99.toFixed(1)), tdr(x.drops ? `${x.drops} 次，共 ${span(x.down_ms / 1000)}` : "没有"))))]);
 }
 
 function labRules(o) {

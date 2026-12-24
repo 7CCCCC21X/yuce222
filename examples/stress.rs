@@ -576,7 +576,7 @@ fn lab(secs: u64, speed: f64, seed: u64) {
     println!(
         "\n跑了 {:.1} 小时（{speed} 倍速），接口故障 {faults} 次、恢复推送 {cuts} 次、杀进程或重启 {kills} 次；内存最多 {top:.0} MB；断线记录 {} 条",
         (b.r.clock.now_ms() - NOON) as f64 / 3_600_000.0,
-        b.count("SELECT COUNT(*) FROM links")
+        b.count("SELECT COUNT(*) FROM links WHERE kind <> 'start'")
     );
     let minutes = (b.r.clock.now_ms() - NOON) as f64 / 60_000.0;
     let per = |kinds: &[&str]| kinds.iter().map(|k| b.r.sim.seen(k).len()).sum::<usize>() as f64 / minutes;
