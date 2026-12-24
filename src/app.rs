@@ -192,6 +192,7 @@ impl App {
         let core = &e.core.clone();
         e.supervise(self.side(), "停摆监视", crate::recovery::watch::run);
         e.supervise(self.side(), "备份", backup_loop);
+        e.supervise(self.side(), "三组模拟", crate::lab::run);
         if !e.closed.is_empty() {
             return;
         }

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::life::Life;
+use common::push::Push;
 use common::rig::{env, Opts, Rig, NOON};
 use preopen::notify::{LogRing, RingLayer};
 use preopen::web::auth::hash_password;
@@ -40,7 +41,14 @@ fn main() {
     e.push(("WEB_VIEWER_PASSWORD_HASH", viewer));
     let checked: preopen::config::Env = e.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
     preopen::config::PreopenSettings::from_env(&checked, true).unwrap_or_else(|e| panic!("演示配置写错了：{e}"));
-    let mut r = Rig::new(Opts { at: NOON, speed, lag_ms: 5_000, ahead_min: 90, env: e });
+    let mut r = Rig::prepare(Opts { at: NOON, speed, lag_ms: 5_000, ahead_min: 90, env: e });
+    // 三组模拟：模拟的盘口、成交、币安秒线
+    r.sim.st.lock().floor_seed = 7;
+    let push = r.rt.block_on(Push::start(r.sim.clone()));
+    r.env.extend(push.env().into_iter().map(|(k, v)| (k.to_string(), v)));
+    r.env.insert("LAB_DB".into(), r.dir.path().join("lab.sqlite3").display().to_string());
+    r.env.insert("LAB_NODE".into(), "演示".into());
+    r.start();
     r.sim.latency_us.store(1_500, std::sync::atomic::Ordering::Relaxed);
     *r.sim.limits.lock() = (500, 250, 40);
     let side = r.app().side().clone();

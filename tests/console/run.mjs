@@ -25,7 +25,7 @@ watch(page);
 const open = async name => { await page.goto(home + "#" + name); await page.waitForFunction(() => document.querySelector(".main .head h1")); await sleep(150); };
 const text = () => page.locator(".main").innerText();
 const box = () => page.locator(".box");
-const pages = ["overview", "orders", "fills", "review", "markets", "global", "cards", "levels", "timing", "risk", "limits", "latency", "logs", "health"];
+const pages = ["overview", "orders", "fills", "review", "lab", "markets", "global", "cards", "levels", "timing", "risk", "limits", "latency", "logs", "health"];
 
 await check("口令不对登不进去", async () => {
   await page.goto(home);
@@ -53,6 +53,55 @@ await check("延迟页有五个计数", async () => {
   const t = await text();
   for (const x of ["撤单请求没成", "撤单换连接补发", "到期前没撤掉的单", "提前发出的撤单", "下单结果未知"]) must(t.includes(x), "少了 " + x);
   must(!/提前发出的撤单 [1-9]/.test(t), "有提前撤的：" + t.slice(0, 200));
+});
+await check("三组模拟：在跑，写明不发真实订单", async () => {
+  await open("lab");
+  const t = await text();
+  must(t.includes("只记账，不发真实订单") && t.includes("停止模拟") && !t.includes("没有跑起来"), t.slice(0, 300));
+  // 第一场要等它开场、结束、出结果
+  await page.waitForFunction(() => document.querySelectorAll(".main table tbody tr").length > 10, null, { timeout: 90000 });
+  must((await text()).includes("各组独立，不能加起来"), "没有写明不能合计");
+});
+await check("三组模拟：五个分页都出得来", async () => {
+  for (const [tab, word] of [["rounds&grp=A2", "模拟挂单"], ["now", "合计最差亏"], ["feeds", "到达延迟"], ["rules", "写死的规则"]]) {
+    await open("lab?tab=" + tab);
+    await page.waitForFunction(w => document.querySelector(".main").innerText.includes(w), word, { timeout: 60000 });
+    must(!(await text()).includes("没画出来"), tab);
+    must(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), tab + " 横向溢出");
+    await page.screenshot({ path: `${shots}/电脑-lab-${tab.split("&")[0]}.png`, fullPage: true });
+  }
+  must((await text()).includes("B 组：参考价看最近几秒的成交"), "没有设置");
+});
+await check("三组模拟：换组、换情景、没挂的也列", async () => {
+  await open("lab?tab=rounds");
+  await page.locator(".seg button", { hasText: "A 同时点对照" }).click();
+  await page.waitForFunction(() => location.hash.includes("grp=A2") && document.querySelectorAll(".main tbody tr").length > 0);
+  await page.locator(".seg button", { hasText: "宽松" }).click();
+  await page.locator('.main input[type="checkbox"]').check();
+  await page.waitForFunction(() => location.hash.includes("scene=loose") && location.hash.includes("all=1"));
+});
+await check("三组模拟：改规则前说清楚会重新记", async () => {
+  await open("lab?tab=rules");
+  const f = page.locator('[data-keep="LAB_C_CENTS"]');
+  await f.fill("46");
+  await f.press("Tab");
+  await page.click("text=看看影响并保存");
+  await box().waitFor();
+  must((await box().innerText()).includes("重新开始记"), await box().innerText());
+  await box().getByText("取消", { exact: true }).click();
+  await page.click("text=放弃");
+});
+await check("三组模拟：停下、再打开，都要确认", async () => {
+  await open("lab");
+  await page.click("text=停止模拟");
+  await box().waitFor();
+  await box().getByText("保存", { exact: true }).click();
+  await page.waitForSelector("text=开始模拟");
+  await page.click("text=开始模拟");
+  await box().waitFor();
+  must((await box().innerText()).includes("不发真实订单"), await box().innerText());
+  await box().getByText("保存", { exact: true }).click();
+  await page.waitForSelector("text=停止模拟");
 });
 await check("总览每秒刷新", async () => {
   await open("overview");

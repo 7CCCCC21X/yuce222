@@ -154,6 +154,8 @@ pub struct Bells {
     pub ready: Notify,
     pub house: Notify,
     pub watch: Notify,
+    /// 模拟的设置变了。
+    pub lab: Notify,
     /// 从来不响：只等时间的循环用。
     pub never: Notify,
     /// 测试用：下一次下单在占住位置之后崩溃一次。
@@ -235,6 +237,8 @@ pub struct Engine {
     pub archived: crate::review::ArchivedCount,
     /// 停摆监视用：各环节最近一次成功的时刻。
     pub pulse: crate::recovery::watch::Pulse,
+    /// 三组模拟：只读行情，不发订单。
+    pub lab: crate::lab::Lab,
     pub started_ms: i64,
     /// 账户打不开的原因；空 = 正常。打不开时账本一个字都不改，也不跑任何交易循环。
     pub closed: String,
@@ -292,6 +296,7 @@ impl Engine {
             recon: Default::default(),
             archived: Default::default(),
             pulse: Default::default(),
+            lab: Default::default(),
             started_ms: now,
             closed: p.closed,
             core: p.core,
@@ -487,7 +492,7 @@ impl Engine {
         self.lock().gate.stopping = true;
         self.tasks.stop.send_replace(true);
         let b = &self.bells;
-        for bell in [&b.scan, &b.place, &b.account, &b.settle, &b.redeem, &b.ready, &b.house, &b.watch] {
+        for bell in [&b.scan, &b.place, &b.account, &b.settle, &b.redeem, &b.ready, &b.house, &b.watch, &b.lab] {
             bell.notify_waiters();
             bell.notify_one();
         }

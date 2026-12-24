@@ -53,6 +53,15 @@ pub const FILE_ONLY: &[(&str, &str, &str)] = &[
     ("CME_CLOSED_DAYS", "内置到 2027-12-24", "黄金、原油整天休市的日子"),
     ("HOLIDAYS_US", "内置到 2027-12-24", "美股休市日"),
     ("US_HALF_DAYS", "内置到 2027-11-26", "美股 13:00 提前收盘的日子"),
+    ("LAB_MARKET", "BTC-5M", "三组模拟看哪个市场。方案只针对 BTC 5 分钟；测试网没有 5 分钟场，可以写 BTC-1H 试跑"),
+    ("LAB_API_KEY", "", "三组模拟单独用的接口 Key；空 = 和预挂共用，额度排在预挂后面"),
+    ("LAB_DB", "DATA_DIR/lab.sqlite3", "三组模拟的账本，和实盘账本分开"),
+    ("LAB_NODE", "", "这台机器叫什么（如 东京、新加坡），两地比延迟时用"),
+    ("LAB_WATCH", "moonboi2、relentless3 的地址", "对照账户，写成 名字=0x地址，逗号分隔。只看它们的公开成交，核对预测说中没有"),
+    ("LAB_OWN", "", "自己的账户地址，逗号分隔：算反向参考价时剔除。PREDICT_ACCOUNT 和实盘的下单地址自动算在内"),
+    ("LAB_PREDICT_WS", "wss://ws.predict.fun/ws", "Predict 盘口推送的地址；off = 不用推送，改成每 5 秒查一次"),
+    ("LAB_BINANCE_WS", "两个官方地址", "币安秒线推送的地址，几个用逗号隔开，一个不通换下一个"),
+    ("LAB_BINANCE_API", "两个官方地址", "币安历史秒线的地址，补缺的几秒时用"),
 ];
 
 /// 旧机器人用、本程序用不到的：配置照搬过来时不用提醒。
@@ -104,7 +113,7 @@ fn distance(a: &str, b: &str) -> usize {
 
 /// 看起来是写给本程序、却没有这个变量的名字，多半是拼错了：不提醒的话，写错的止损线会悄悄不起作用。
 pub fn unknown(env: &Env) -> Vec<String> {
-    const MINE: [&str; 7] = ["PREOPEN_", "LIVE_", "PREDICT_", "WEB_", "BACKUP_", "CANCEL_", "HOLIDAYS_"];
+    const MINE: [&str; 8] = ["PREOPEN_", "LIVE_", "PREDICT_", "WEB_", "BACKUP_", "CANCEL_", "HOLIDAYS_", "LAB_"];
     env.keys()
         .filter(|k| MINE.iter().any(|p| k.starts_with(p)) && !known(k))
         .map(|k| {
@@ -119,7 +128,8 @@ pub fn unknown(env: &Env) -> Vec<String> {
 
 /// 值写得看不懂的开关：按默认处理，但要说出来。
 pub fn odd_switches(env: &Env) -> Vec<String> {
-    const SWITCHES: [&str; 11] = [
+    const SWITCHES: [&str; 12] = [
+        "LAB",
         "WEB_ALLOW_PLAIN",
         "DRY_RUN",
         "LIVE_TRADING_ALLOWED",
@@ -177,7 +187,7 @@ pub fn document() -> String {
         "HOLIDAYS_US",
     ];
     for (name, default, hint) in FILE_ONLY {
-        let star = if NEW.contains(name) || *name == "US_HALF_DAYS" { " ★" } else { "" };
+        let star = if NEW.contains(name) || *name == "US_HALF_DAYS" || name.starts_with("LAB_") { " ★" } else { "" };
         let shown = if default.is_empty() { "（空）".to_string() } else { format!("`{default}`") };
         out += &format!("| `{name}`{star} | {shown} | {hint} |\n");
     }
@@ -193,13 +203,14 @@ pub fn document() -> String {
         ("risk", "风控"),
         ("limits", "接口额度"),
         ("misc", "其他"),
+        ("lab", "三组模拟"),
     ];
     let clean = |t: &str| t.replace('\n', " ").replace('|', "｜");
     for (page, title) in pages {
         out += &format!("\n### {title}\n\n| 变量 | 默认 | 说明 |\n|---|---|---|\n");
         for s in keys::all().iter().filter(|s| s.page == page && s.card.is_none()) {
             let v = keys::value_of(&base, &s.key);
-            let star = if s.key == "PREOPEN_APP_OTHER_KEYS" { " ★" } else { "" };
+            let star = if s.key == "PREOPEN_APP_OTHER_KEYS" || s.key.starts_with("LAB") { " ★" } else { "" };
             out += &format!(
                 "| `{}`{star} | {} | {}。{} |\n",
                 s.key,

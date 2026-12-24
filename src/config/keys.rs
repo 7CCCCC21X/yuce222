@@ -27,7 +27,7 @@ pub struct Setting {
     pub key: String,
     pub label: String,
     pub hint: String,
-    /// 所在页面：run / markets / global / levels / timing / cards / risk / limits / misc。
+    /// 所在页面：run / markets / global / levels / timing / cards / risk / limits / misc / lab。
     pub page: &'static str,
     pub form: Form,
     /// 单独属于哪张卡。
@@ -118,6 +118,19 @@ fn general() -> Vec<Setting> {
         s("LIVE_NOTIFY", "misc", onoff(), "Telegram 普通通知", "关了以后仍会发重要提醒：止损触发、停住不动、领取失败、账本写不进、对账不符。"),
         s("LIVE_ORPHAN_CANCEL", "misc", onoff(), "自动撤掉没有记录的预挂单", "本程序自己发过、账本里却没有记录的挂单，2 分钟后自动撤掉。别的程序（比如旧机器人）挂的单从不自动撤，只提醒并先停止新挂。"),
         s("PREOPEN_RECONCILE", "misc", onoff(), "每小时对账", "拿 Predict 的成交记录和账本逐场核对，对不上就提醒；只提醒，不改账。"),
+        s("LAB", "lab", Form::Choice(vec![("on", "开：只记账，不发真实订单"), ("off", "关")]), "三组模拟",
+          "照《BTC 5 分钟盘前做市方案》跑 A、B、C 三组和 A 组的同时点对照，各记一本账。只读公开行情和成交，绝不发真实订单，和预挂互不影响。关掉再开，规则没变就接着记。"),
+        s("LAB_SHARES", "lab", Form::Number(vec!["20", "40", "120"], "份", ""), "每一侧最多份数", "1～10000。四组都一样；已成交的和还挂着的一起算。"),
+        s("LAB_A_CENTS", "lab", Form::Number(vec!["47", "48", "49"], "¢", ""), "A 组：双边价", "两边都按这个价挂。同时点对照用同一个价。"),
+        s("LAB_B_CENTS", "lab", Form::Text(vec!["50,51", "50", "50,51,52"], "不能空"), "B 组：首单只挂哪几个价", "估价 = 两侧合计 − 反向参考价，落在这几个价里才挂；50～53¢ 里没写的只观察。"),
+        s("LAB_PAIR_CENTS", "lab", Form::Number(vec!["98", "99"], "¢", ""), "B 组：两侧合计不超过", "50～100。反向单的限价 = 这个数 − 主侧成交价。"),
+        s("LAB_Q_SECONDS", "lab", Form::Number(vec!["60", "120", "300"], "秒", ""), "B 组：参考价看最近几秒的成交", "10～3600。这段时间里没有反向成交就不挂。"),
+        s("LAB_C_CENTS", "lab", Form::Number(vec!["46", "47", "48"], "¢", ""), "C 组：挂单价", "顺势那一边只挂一次。"),
+        s("LAB_C_BP", "lab", Form::Text(vec!["5-25", "10-25"], "不能空"), "C 组：偏离范围", "单位 bp（0.01%），写成 5-25。快线比慢线高（低）这么多才挂。"),
+        s("LAB_A_MAX_ROUNDS", "lab", Form::Number(vec!["100", "300"], "场", ""), "A 组：最多同时开着几场", "1～2000。提前 24 小时挂满是 288 场，再加等结果的几场。"),
+        s("LAB_A_MAX_RISK_USD", "lab", Form::Number(vec!["2000", "6000"], "$", ""), "A 组：合计最差亏多少", "每场按只成交输的那一边算，48¢ × 40 份是 19.2。"),
+        s("LAB_MAX_ROUNDS", "lab", Form::Number(vec!["3", "6", "10"], "场", ""), "B、C、同时点对照：最多同时开着几场", "三组各算各的。出了结果才算关掉。"),
+        s("LAB_MAX_RISK_USD", "lab", Form::Number(vec!["60", "150", "300"], "$", ""), "B、C、同时点对照：合计最差亏多少", "三组各算各的。单边 51¢ × 40 份最差亏 20.4。"),
     ]
 }
 
@@ -223,6 +236,9 @@ pub fn value_of(c: &Config, key: &str) -> String {
     let usd = |v: crate::util::num::Usd| decimal_text(v.0);
     let milli = |v: i64| decimal_text(v as i128 * (WEI / 1000));
     let p = &c.preopen;
+    if let Some(v) = c.lab.value_of(key) {
+        return v;
+    }
     match key {
         "PREOPEN_15M" => flag(p.enabled),
         "LIVE" => c.live_mode.spec().into(),

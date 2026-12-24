@@ -60,6 +60,7 @@ impl From<String> for Reply {
 const HELP: &str = "预挂机器人：\n\
 /preopen 状态　/check 体检　/orders 挂单　/fills 最近成交\n\
 /pnl 盈亏　/risk 风控　/latency 延迟　/limits 接口额度　/queue 排队位置　/missing 没挂的场次\n\
+/lab 三组模拟的成绩\n\
 /pause 暂停并撤单　/resume 恢复　/cancel 全部撤单（/cancel BTC-5M 只撤一张卡）　/stop 紧急停止\n\
 /on 打开预挂　/off 关闭预挂　/weekend on|btc|off 周末挂不挂　/redeem 领取\n\
 改其他设置请用控制台。";
@@ -159,6 +160,7 @@ impl Bot {
             "/limits" | "额度" => self.limits().into(),
             "/queue" | "/排队" | "排队" => self.queue().into(),
             "/missing" | "/probe" | "没挂" => self.missing().into(),
+            "/lab" | "模拟" => self.lab().await.into(),
             "/pause" | "暂停" => ask(format!("暂停预挂：马上撤掉 {} 张挂单，之后不挂新的，直到恢复。确认？", resting()), Act::Pause),
             "/resume" | "恢复" => ask(format!("恢复预挂。现在：{}。确认？", view::mode(eng).word), Act::Resume),
             "/stop" | "/emergency" | "紧急停止" => {
@@ -363,6 +365,12 @@ impl Bot {
         } else {
             format!("最近成交：\n{}", rows.join("\n"))
         }
+    }
+
+    async fn lab(&self) -> String {
+        let eng = self.control.eng.clone();
+        let work = move || crate::lab::view::text(Some(&eng), &eng.live().config.lab.db, eng.now());
+        tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| "模拟的成绩没算出来".into())
     }
 
     async fn pnl(&self) -> String {

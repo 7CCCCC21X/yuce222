@@ -318,6 +318,33 @@ async fn review_page(State(web): State<Shared>, q: Params) -> Response {
     }
 }
 
+/// 三组模拟的总览；`run` 不写 = 最新的一轮。
+async fn lab_page(State(web): State<Shared>, q: Params) -> Response {
+    let (eng, run) = (web.eng().clone(), param(&q, "run").parse().unwrap_or(0));
+    match tokio::task::spawn_blocking(move || crate::lab::view::page(&eng, run)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => say(StatusCode::INTERNAL_SERVER_ERROR, "模拟的成绩没算出来"),
+    }
+}
+
+/// 三组模拟的逐场明细。
+async fn lab_rounds(State(web): State<Shared>, q: Params) -> Response {
+    use crate::lab::world::{Group, Scene};
+    let (Some(g), Some(s)) = (Group::parse(param(&q, "grp")), Scene::parse(param(&q, "scene"))) else {
+        return say(StatusCode::BAD_REQUEST, "要写明是哪一组、哪种情景");
+    };
+    let path = web.eng().live().config.lab.db.clone();
+    let (run, page, all) = (param(&q, "run").parse().unwrap_or(0), param(&q, "page").parse().unwrap_or(0), param(&q, "all") == "1");
+    if !path.exists() {
+        return Json(json!({"run": 0, "total": 0, "size": 1, "page": 0, "rows": []})).into_response();
+    }
+    match tokio::task::spawn_blocking(move || crate::lab::view::rounds(&path, run, g, s, all, page)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => say(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => say(StatusCode::INTERNAL_SERVER_ERROR, "明细没读出来"),
+    }
+}
+
 async fn settings(State(web): State<Shared>) -> Json<Value> {
     let live = web.eng().live();
     Json(json!({
@@ -434,6 +461,8 @@ pub fn router(web: Shared) -> Router {
             }),
         )
         .route("/api/review", get(review_page))
+        .route("/api/lab", get(lab_page))
+        .route("/api/lab/rounds", get(lab_rounds))
         .route("/api/risk", get(|State(w): State<Shared>| async move { Json(view::risk(w.eng())) }))
         .route("/api/limits", get(|State(w): State<Shared>| async move { Json(view::limits(w.eng())) }))
         .route("/api/latency", get(|State(w): State<Shared>| async move { Json(view::latency(w.eng())) }))

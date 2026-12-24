@@ -24,6 +24,11 @@ pub fn open(path: &Path) -> Result<Connection, String> {
 /// 在线备份：在一个只读快照里一口气拷完，不挡写入（分批拷的话，期间每写一次都会从头再来）。
 /// 先写临时文件，检查通过再改名。
 pub fn backup(from: &Connection, dir: &Path, stem: &str, now_ms: i64, tag: &str) -> Result<PathBuf, String> {
+    backup_of(from, dir, stem, now_ms, tag, "pairs")
+}
+
+/// 同上；`table`：检查备份时这张表必须在。
+pub fn backup_of(from: &Connection, dir: &Path, stem: &str, now_ms: i64, tag: &str, table: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("建不了备份目录 {}：{e}", dir.display()))?;
     let day = beijing(now_ms).date;
     let clock: String = stamp(now_ms, true).chars().skip(6).filter(|c| *c != ':').collect();
@@ -40,7 +45,7 @@ pub fn backup(from: &Connection, dir: &Path, stem: &str, now_ms: i64, tag: &str)
         }
         drop(b);
         to.pragma_update(None, "journal_mode", "DELETE")?;
-        check(&to)
+        check(&to, table)
     })();
     if let Err(e) = done {
         let _ = std::fs::remove_file(&temp);
@@ -51,19 +56,19 @@ pub fn backup(from: &Connection, dir: &Path, stem: &str, now_ms: i64, tag: &str)
     Ok(path)
 }
 
-fn check(conn: &Connection) -> rusqlite::Result<()> {
+fn check(conn: &Connection, table: &str) -> rusqlite::Result<()> {
     let said: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     if said != "ok" {
         return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT), Some(said)));
     }
-    conn.query_row("SELECT COUNT(*) FROM pairs", [], |_| Ok(()))
+    conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |_| Ok(()))
 }
 
 /// 一个账本文件是否完整可用；返回工作记录数。
 pub fn verify(path: &Path) -> Result<i64, String> {
     let conn =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("{} 打不开：{e}", path.display()))?;
-    check(&conn).map_err(|e| format!("{} 不完整：{e}", path.display()))?;
+    check(&conn, "pairs").map_err(|e| format!("{} 不完整：{e}", path.display()))?;
     conn.query_row("SELECT COUNT(*) FROM pairs", [], |r| r.get(0)).map_err(|e| e.to_string())
 }
 

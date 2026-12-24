@@ -74,7 +74,8 @@ fn meminfo(key: &str) -> f64 {
         / 1024.0
 }
 
-fn disk(path: &std::path::Path) -> Option<(f64, f64)> {
+/// （剩余 GB, 已用百分比）。
+pub fn disk(path: &std::path::Path) -> Option<(f64, f64)> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: 路径是有效的 C 字符串，结果写进栈上的结构。

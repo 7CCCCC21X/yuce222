@@ -47,7 +47,7 @@ const DENIED_MAX: u32 = 3;
 /// 一次撤单请求最多几张（官方文档的上限）。
 pub const REMOVE_MAX: usize = 100;
 
-const AGENT: &str = concat!("predict-preopen/", env!("CARGO_PKG_VERSION"));
+pub const AGENT: &str = concat!("predict-preopen/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ErrKind {
@@ -390,7 +390,7 @@ fn jwt_expiry_ms(token: &str) -> i64 {
 }
 
 /// 路径里的一段：只放行安全字符。
-fn segment(s: &str) -> String {
+pub fn segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {

@@ -131,6 +131,11 @@ pub struct State {
     pub token_ms: i64,
     /// 这个时刻之前发的凭证作废了。
     pub revoked_before: i64,
+    /// 别人的交易：种子；0 = 没有别人，盘口固定、成交记录是空的。
+    pub floor_seed: u64,
+    pub tales: BTreeMap<u64, super::floor::Tale>,
+    /// 这几场的成交记录晚这么久才查得到。
+    pub slow_index: HashMap<String, i64>,
 }
 
 /// 可以悄悄断掉的连接：断了之后写进去的石沉大海，也再读不到任何东西，但不报错。
@@ -211,6 +216,7 @@ fn kind_of(method: &str, path: &str) -> &'static str {
         ("GET", x) if x.starts_with("/v1/orders/") || x.starts_with("/v2/orders/") => "order",
         ("GET", x) if x.starts_with("/v1/categories/") => "category",
         ("GET", x) if x.starts_with("/v1/series/") => "series",
+        ("GET", "/v1/markets/orderbooks") => "books",
         ("GET", x) if x.ends_with("/orderbook") => "book",
         ("GET", x) if x.starts_with("/v1/markets/") => "market",
         _ => "other",
@@ -218,7 +224,7 @@ fn kind_of(method: &str, path: &str) -> &'static str {
 }
 
 fn trading(kind: &str) -> bool {
-    matches!(kind, "place" | "remove" | "remove-hash" | "orders" | "order" | "book")
+    matches!(kind, "place" | "remove" | "remove-hash" | "orders" | "order" | "book" | "matches")
 }
 
 fn query(path: &str, key: &str) -> Option<String> {
@@ -632,7 +638,17 @@ impl Sim {
                 Some(m) => ok(Sim::market_json(m)),
                 None => no(404, "not_found"),
             },
-            "book" => ok(json!({"bids": [["0.49", "35"]], "asks": [["0.51", "20"]]})),
+            "book" => match clean.split('/').nth(3).and_then(|id| id.parse().ok()).and_then(|id| self.tale_book(&mut st, id)) {
+                Some(b) => ok(b),
+                None => ok(json!({"bids": [["0.49", "35"]], "asks": [["0.51", "20"]]})),
+            },
+            "books" => {
+                let ids: Vec<u64> = query(path, "ids").unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect();
+                if ids.len() > 100 {
+                    return no(400, "bad_request");
+                }
+                ok(Value::Array(ids.into_iter().filter_map(|id| self.tale_book(&mut st, id)).collect()))
+            }
             "place" => {
                 let node = if v2 { &v["order"] } else { &v["data"]["order"] };
                 let text = |k: &str| node.get(k).map(|x| x.as_str().map_or(x.to_string(), str::to_string)).unwrap_or_default();
@@ -749,7 +765,25 @@ impl Sim {
             }
             "authorize" => ok(json!({"validFrom": "1", "refBlock": "2", "nonce": "3", "signature": format!("0x{}", "ab".repeat(65))})),
             "positions" => Reply(200, json!({"success": true, "data": st.positions, "cursor": null})),
-            "matches" => Reply(200, json!({"success": true, "data": [], "cursor": null})),
+            "matches" => {
+                let int = |k: &str| query(path, k).and_then(|x| x.parse::<i64>().ok());
+                let id = int("marketId").unwrap_or(0) as u64;
+                let Some(m) = st.markets.get(&id).cloned().filter(|m| m.v2 == v2 && query(path, "signerAddress").is_none()) else {
+                    return Reply(200, json!({"success": true, "data": [], "cursor": null}));
+                };
+                let late = st.slow_index.get(&m.slug).copied().unwrap_or(0);
+                let now = self.clock.now_ms() - late;
+                let (after, before) = (int("executedAfter").unwrap_or(0), int("executedBefore").unwrap_or(i64::MAX));
+                let _ = self.tale_book(&mut st, id);
+                let rows = st.tales.get(&id).map_or(vec![], |t| t.matches(id, v2, now, after, before));
+                let (size, from) = (int("first").unwrap_or(50) as usize, int("after").unwrap_or(0) as usize);
+                let page: Vec<Value> = rows.iter().skip(from).take(size).cloned().collect();
+                let more = from + page.len() < rows.len();
+                Reply(
+                    200,
+                    json!({"success": true, "data": page, "cursor": if more { json!((from + size).to_string()) } else { Value::Null }}),
+                )
+            }
             _ => no(404, "not_found"),
         }
     }
@@ -797,6 +831,18 @@ impl Sim {
             }
             _ => Value::Null,
         }
+    }
+
+    // --- 别人的交易 -------------------------------------------------------------------------------------------
+
+    fn tale_book(&self, st: &mut State, id: u64) -> Option<Value> {
+        let (seed, now) = (st.floor_seed, self.clock.now_ms());
+        let m = st.markets.get(&id).filter(|_| seed != 0)?;
+        let (listed, start) = (m.listed_ms, m.start);
+        Some(st.tales.entry(id).or_insert_with(|| super::floor::Tale::new(seed, id, listed, start)).book(id, now))
+    }
+    pub fn floor_book(&self, id: u64) -> Option<Value> {
+        self.tale_book(&mut self.st.lock(), id)
     }
 
     // --- 测试里直接摆弄 ---------------------------------------------------------------------------------------
@@ -866,7 +912,7 @@ fn http_date(ms: i64) -> String {
     format!("Mon, {d:02} {} {y} {:02}:{:02}:{s:02} GMT", months[m as usize - 1], w.hour, w.minute)
 }
 
-fn rfc3339(ms: i64) -> String {
+pub fn rfc3339(ms: i64) -> String {
     use preopen::util::time::Wall;
     let w = Wall::at(ms, 0);
     let (y, m, d) = w.date.parts();

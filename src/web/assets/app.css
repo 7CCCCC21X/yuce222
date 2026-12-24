@@ -126,6 +126,13 @@ th:last-child,td:last-child{padding-right:0}
 .chart .ln{fill:none;stroke:var(--accent);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
 .chart .cross{stroke:var(--ink-3);stroke-width:1}
 .chart .pt{fill:var(--accent);stroke:var(--surface);stroke-width:2}
+.chart .ln.s1,.chart .pt.s1{--c:#338ced} .chart .ln.s2,.chart .pt.s2{--c:#e76624} .chart .ln.s3,.chart .pt.s3{--c:#00a888} .chart .ln.s4,.chart .pt.s4{--c:#d28e05}
+.chart .ln[class*=" s"]{stroke:var(--c)} .chart .pt[class*=" s"]{fill:var(--c)}
+.legend{display:flex;flex-wrap:wrap;gap:4px 18px;color:var(--ink-2);font-size:12.5px;margin-bottom:6px}
+.key{display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:7px;vertical-align:middle}
+.key.s1{background:#338ced} .key.s2{background:#e76624} .key.s3{background:#00a888} .key.s4{background:#d28e05}
+.gap-y{height:14px}
+.lab-say{white-space:normal;min-width:150px;max-width:220px;margin-left:auto}
 .tip{position:absolute;pointer-events:none;background:var(--raise);border:1px solid var(--line);border-radius:var(--r-s);padding:6px 10px;font-size:12.5px;white-space:nowrap;z-index:5;transform:translate(-50%,-100%)}
 .tip b{display:block;font-size:14px}
 .meter{height:8px;border-radius:4px;background:#23303f;overflow:hidden;margin:5px 0 3px}

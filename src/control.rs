@@ -125,6 +125,9 @@ impl Control {
             }
         }
         let config = Config::from_env(&merged(&self.base, &saved))?;
+        if !config.lab_error.is_empty() && changes.keys().any(|k| k.starts_with("LAB")) {
+            return Err(config.lab_error);
+        }
         let changed: Vec<Changed> = keys::all()
             .iter()
             .filter_map(|s| {
@@ -140,6 +143,12 @@ impl Control {
             } else {
                 format!("保存后仍不会下单：{trouble}")
             });
+        }
+        let (old, new) = (&live.config.lab, &config.lab);
+        if old.on && new.on && old.rules != new.rules {
+            warnings.push("三组模拟会结束这一轮、重新开始记：规则变了，前后不能放在一起比。还没开场的模拟单作废".into());
+        } else if !old.on && new.on {
+            warnings.push("开始模拟：只读公开行情和成交，不发真实订单。读取会占一点接口额度，排在预挂后面".into());
         }
         let impact = impact(&self.eng, &config);
         if impact.withdraw.1 > 0 {
@@ -187,7 +196,7 @@ impl Control {
             eng.check_stops();
         }
         drop(adopting);
-        for b in [&eng.bells.cancel, &eng.bells.scan, &eng.bells.place, &eng.bells.account, &eng.bells.watch] {
+        for b in [&eng.bells.cancel, &eng.bells.scan, &eng.bells.place, &eng.bells.account, &eng.bells.watch, &eng.bells.lab] {
             b.notify_one();
         }
         if !preview.changed.is_empty() {
@@ -219,23 +228,51 @@ impl Control {
             return format!("⚠️ 但一张单都没撤。{why}");
         }
         // 记下暂停和选出要撤的在同一次加锁里：撤单循环不会同时再撤一遍
+        let mut flying: Vec<Rid> = vec![];
         let set = |st: &mut State| {
             st.gate.paused = Some(pause.clone());
             eng.store.set("paused", Some(&pause.to_json()));
             // 没关闭的都算：挂着的、撤单中的
-            st.book.working().filter(|(_, p)| p.phase != Phase::Closed).map(|x| x.0).collect()
+            let rows: Vec<Rid> = st.book.working().filter(|(_, p)| p.phase != Phase::Closed).map(|x| x.0).collect();
+            flying = rows.iter().copied().filter(|id| st.placing.contains(id)).collect();
+            rows
         };
         let reason = if emergency { "紧急停止" } else { "人工暂停" };
         let sent = eng.withdraw_from(set, reason, true, Some(Duration::from_secs(25)));
         eng.queue.clear();
         self.note(who, if emergency { "紧急停止" } else { "暂停预挂" });
         let out = sent.await;
+        let late = self.landed(&flying).await;
         let told = eng.store.flush().await.unwrap_or_else(|_| Err("写入线程已停止".into()));
         let mut text = self.removal_words(&out);
+        if late > 0 {
+            text += &format!("，按下时正在路上的 {late} 张也撤了");
+        }
         if let Err(e) = told {
             text += &format!("。⚠️ 暂停没写进账本（{e}）：这次运行一直有效，但现在重启会恢复挂单");
         }
         text
+    }
+
+    /// 按下那一刻请求已经发出、应答还没回来的：下单那一路收到应答就撤。等它们撤完再回话，最多三秒。
+    /// 返回其中挂上过、现在已经不在盘口的张数。
+    async fn landed(&self, rows: &[Rid]) -> usize {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let (now, mut busy, mut gone) = (self.eng.now(), false, 0);
+            {
+                let st = self.eng.lock();
+                for p in rows.iter().filter_map(|id| st.book.get(*id).map(|p| (id, p))) {
+                    let left = p.1.resting(now);
+                    busy |= st.placing.contains(p.0) || left > 0;
+                    gone += p.1.legs().filter(|(_, l)| !l.id.is_empty()).count().saturating_sub(left);
+                }
+            }
+            if !busy || std::time::Instant::now() >= until {
+                return gone;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// 撤单结果的说法：撤了几张、没撤成几张、结果未知几张。

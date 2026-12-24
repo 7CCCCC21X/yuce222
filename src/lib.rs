@@ -12,6 +12,7 @@ pub mod config;
 pub mod control;
 pub mod discovery;
 pub mod engine;
+pub mod lab;
 pub mod market;
 pub mod metrics;
 pub mod network;

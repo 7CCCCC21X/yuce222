@@ -9,6 +9,8 @@
 //!   locks N    约 N 张挂着时，抢账本那把锁最久要等多久：平时、改档位表、全部撤掉
 //!   ledger 文件   跑一小会儿，把账本存成文件（给原项目的代码读，验证能退回去）
 //!   soak S [倍速] [种子]   加速长跑 S 秒：随机成交、随机故障、中途杀进程，结束时逐单核对
+//!   lab S [倍速] [种子]    三组模拟加速长跑 S 秒：随机断线、接口出错、中途杀进程，结束时和模拟交易所逐笔核对、用 Python 重算
+//! 前面加 WITH_LAB=1：三组模拟同时开着，看它对撤单有没有影响
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -16,8 +18,11 @@ mod common;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use common::life::{audit_calm, Life};
+use common::bench::Bench;
+use common::life::{audit_calm, Dice, Life};
+use common::push::Push;
 use common::rig::{env, Opts, Rig, NOON};
+use common::sim::Fault;
 use preopen::metrics::Stage;
 use preopen::util::time::Date;
 
@@ -73,7 +78,19 @@ fn filled(n: usize, at: i64, more: &[(&'static str, &str)]) -> Rig {
     let mut r = Rig::prepare(Opts { at, speed: 1.0, lag_ms: 0, ahead_min: ahead, env: e });
     *r.sim.limits.lock() = LOOSE;
     r.sim.latency_us.store(2_000, Ordering::Relaxed);
+    if std::env::var_os("WITH_LAB").is_some() {
+        r.sim.st.lock().floor_seed = 11;
+        let push = r.rt.block_on(Push::start(r.sim.clone()));
+        r.env.extend(push.env().into_iter().map(|(k, v)| (k.to_string(), v)));
+        r.env.insert("LAB_DB".into(), r.dir.path().join("lab.sqlite3").display().to_string());
+    }
     r.start();
+    if std::env::var_os("WITH_LAB").is_some() {
+        r.wait("模拟跑起来", 60, || {
+            r.eng().lab.session().is_some_and(|s| s.st.lock().rounds.len() > 10 && s.st.lock().avg.read().is_some())
+        });
+        println!("三组模拟同时开着：盯着 {} 场", r.eng().lab.session().unwrap().st.lock().rounds.len());
+    }
     let began = Instant::now();
     let want = n * 97 / 100;
     r.wait("挂满", 180, || r.sim.open().len() >= want);
@@ -107,7 +124,11 @@ fn main() {
             let num = |i: usize, d: u64| args.get(i).and_then(|x| x.parse().ok()).unwrap_or(d);
             soak(n as u64, num(2, 200) as f64, num(3, 1));
         }
-        _ => println!("场景：cancel N | sparse N | listing | pause N | quiet 秒 | locks N | soak 秒 [倍速] [种子]"),
+        Some("lab") => {
+            let num = |i: usize, d: u64| args.get(i).and_then(|x| x.parse().ok()).unwrap_or(d);
+            lab(n as u64, num(2, 60) as f64, num(3, 1));
+        }
+        _ => println!("场景：cancel N | sparse N | listing | pause N | quiet 秒 | locks N | soak 秒 [倍速] [种子] | lab 秒 [倍速] [种子]"),
     }
 }
 
@@ -504,4 +525,66 @@ fn soak(secs: u64, speed: f64, seed: u64) {
         a.wrong.iter().take(20).for_each(|w| println!("    {w}"));
         std::process::exit(1);
     }
+}
+
+/// 三组模拟加速长跑：断线、接口出错、杀进程随机来；最后每一场都要和模拟交易所逐笔对得上，Python 重算也一致。
+fn lab(secs: u64, speed: f64, seed: u64) {
+    let mut b = Bench::prepare(speed, &[]);
+    b.r.sim.st.lock().floor_seed = seed.wrapping_mul(7_919) + 3;
+    b.r.start();
+    let mut d = Dice::new(seed + 17);
+    let (began, mut faults, mut cuts, mut kills, mut top) = (Instant::now(), 0, 0, 0, 0f64);
+    let mut next = b.r.clock.now_ms() + 120_000;
+    while began.elapsed().as_secs() < secs {
+        let now = b.r.clock.now_ms();
+        b.run_to(now + 1_000);
+        if now < next {
+            continue;
+        }
+        next = now + 20_000 + d.below(160_000) as i64;
+        match d.below(12) {
+            0..=3 => {
+                let kind = ["matches", "book", "books", "category", "market"][d.below(5) as usize];
+                let n = 1 + d.below(12) as usize;
+                b.r.sim.fault(kind, [Fault::Status(503, "service_unavailable"), Fault::Lost, Fault::Cut][d.below(3) as usize].clone(), n);
+                faults += n;
+            }
+            4..=6 => b.push.cut(Some(true), None),
+            7..=8 => b.push.cut(None, Some(true)),
+            9 => {
+                if d.chance(500) {
+                    b.r.restart();
+                } else {
+                    // 相当于断电：最多一分钟的东西没存
+                    b.r.crash();
+                    b.r.start();
+                }
+                kills += 1;
+            }
+            _ => {}
+        }
+        if d.chance(600) {
+            cuts += 1;
+            b.push.cut(Some(false), Some(false));
+        }
+        top = top.max(memory_mb());
+    }
+    b.push.cut(Some(false), Some(false));
+    b.r.sim.clear_faults();
+    b.run_to(b.r.clock.now_ms() + 15 * MIN);
+    b.settle();
+    println!(
+        "\n跑了 {:.1} 小时（{speed} 倍速），接口故障 {faults} 次、恢复推送 {cuts} 次、杀进程或重启 {kills} 次；内存最多 {top:.0} MB；断线记录 {} 条",
+        (b.r.clock.now_ms() - NOON) as f64 / 3_600_000.0,
+        b.count("SELECT COUNT(*) FROM links")
+    );
+    println!("{}", b.recheck());
+    println!("和模拟交易所逐笔核对 {} 处，全部一致", b.against_the_floor());
+    b.no_orders();
+    let gone = b.count("SELECT COUNT(*) FROM rounds WHERE result IS NULL");
+    println!(
+        "结清 {} 场，作废 {gone} 场，收尾时发现漏读过的 {} 场",
+        b.count("SELECT COUNT(*) FROM rounds"),
+        b.count("SELECT COUNT(*) FROM rounds WHERE missed > 0")
+    );
 }

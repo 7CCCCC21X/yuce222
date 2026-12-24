@@ -188,6 +188,7 @@ fn every_question_is_answered() {
         ("/limits", "最近一分钟"),
         ("/queue", "排队位置"),
         ("/missing", "挂"),
+        ("/lab", "三组模拟没有打开"),
         ("/help", "/weekend"),
         ("/weekend", "用法"),
         ("/cancel 不存在", "不认识的卡"),
@@ -206,7 +207,8 @@ fn every_question_is_answered() {
     // 只撤一张卡
     let had = r.sim.open().len();
     f.say(ADMIN, "/cancel btc5");
-    r.wait("撤单确认", 10, || f.sent().last().is_some_and(|m| m["text"].as_str().unwrap().contains("的全部挂单")));
+    // 上一条的“已保存并生效”可能晚一点才到，不要求这条排在最后
+    r.wait("撤单确认", 10, || f.said("的全部挂单"));
     f.press(ADMIN, &f.button().unwrap());
     r.wait("撤了", 10, || f.said("撤掉"));
     assert!(had > 0);

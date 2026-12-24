@@ -188,6 +188,7 @@ fn main() -> ExitCode {
         }
         "hash-password" => cli::hash_password(),
         "verify" => need(1, "要检查的文件").and_then(|p| cli::verify_file(&p)),
+        "lab-compare" => need(1, "第一台机器的模拟账本").and_then(|a| cli::lab_compare(&a, &need(2, "第二台机器的模拟账本")?)),
         _ => cli::environment(file.as_deref()).and_then(|env| match command.as_str() {
             "run" => run(env),
             "check" => cli::check(&env, account),
@@ -204,6 +205,8 @@ fn main() -> ExitCode {
             "backups" => cli::list_backups(&env),
             "handback" => cli::handback(&env),
             "restore" => cli::restore(&env, &need(1, "备份文件")?),
+            "lab-report" => cli::lab_report(&env),
+            "lab-export" => cli::lab_export(&env, &need(1, "导出到哪个目录")?),
             "probe-ledger" => cli::probe_ledger(&env),
             "approve" => cli::approve(&env, args.get(1).map_or("", String::as_str)),
             other => Err(format!("没有“{other}”这个命令\n\n{}", cli::USAGE)),

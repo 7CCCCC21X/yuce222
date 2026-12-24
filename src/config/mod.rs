@@ -4,7 +4,7 @@ mod app;
 pub mod keys;
 pub mod names;
 mod preopen;
-mod read;
+pub(crate) mod read;
 
 pub use app::{read_secret_files, AccountIdentity, Config, DbSync, LiveMode, Secrets, WebAuth, SECRET_NAMES};
 pub use preopen::{

@@ -10,6 +10,7 @@ use zeroize::Zeroize;
 
 use super::preopen::PreopenSettings;
 use super::read::{bounded_int, bounded_usd, get, is_on, lower, not_off, plain_switch, Env};
+use crate::lab::settings::LabSettings;
 use crate::market::cards::{CardId, CARDS};
 use crate::market::Calendar;
 use crate::util::num::Usd;
@@ -26,7 +27,8 @@ const IDENTITY: [&str; 3] = ["PREDICT_PRIVATE_KEY", "PREDICT_ACCOUNT", "PREDICT_
 const FIRST: [&str; 6] = ["PREDICT_PRIVATE_KEY", "PREDICT_ACCOUNT", "PREDICT_CHAIN_ID", "DRY_RUN", "LIVE", "PREOPEN_15M"];
 
 /// 这些变量可以写成 `<名字>_FILE=<路径>`，从文件读（配合 systemd 凭据）。
-pub const SECRET_NAMES: [&str; 7] = [
+pub const SECRET_NAMES: [&str; 8] = [
+    "LAB_API_KEY",
     "PREDICT_PRIVATE_KEY",
     "PREOPEN_API_KEY",
     "PREOPEN_API_KEYS",
@@ -157,6 +159,9 @@ pub struct Config {
     pub cancel_cpu: Option<usize>,
     pub cancel_spin_us: i64,
     pub series_scan: bool,
+    /// 三组模拟的参数；读不通时不跑模拟，不影响交易。
+    pub lab: LabSettings,
+    pub lab_error: String,
     /// 安全模式：读不通的变量及原因，一行一个；空 = 正常。
     pub safe: String,
 }
@@ -346,6 +351,11 @@ impl Config {
             "" | "off" => None,
             t => Some(t.parse().map_err(|_| "CANCEL_CPU 是撤单线程绑定的核心编号（0 起），留空 = 不绑定".to_string())?),
         };
+        // 模拟的参数填错了只是不跑模拟，不能连累实盘进安全模式
+        let (lab, lab_error) = match LabSettings::from_env(env, &data, chain_id == 97) {
+            Ok(l) => (l, String::new()),
+            Err(e) => (LabSettings::from_env(&Env::new(), &data, chain_id == 97).expect("默认的模拟参数"), e),
+        };
         Ok(Config {
             preopen: PreopenSettings::from_env(env, false)?,
             calendar: Calendar::from_env(env)?,
@@ -386,6 +396,8 @@ impl Config {
             cancel_cpu,
             cancel_spin_us: bounded_int(env, "CANCEL_SPIN_US", 200, 0, 2000)?,
             series_scan: not_off(env, "PREOPEN_SERIES_SCAN"),
+            lab,
+            lab_error,
             safe: String::new(),
             env: env.clone(),
         })

@@ -45,6 +45,9 @@ pub const USAGE: &str = "用法：predict-preopen [--env 文件] <命令>\n\
   restore <备份文件>        用备份换掉账本（程序必须已停止；现有账本先另存一份；恢复后是暂停状态）\n\
   handback                  做一份给旧机器人用的账本副本（退回旧机器人时用；现有账本不变）\n\
   approve <standard|yield|predict>  人工确认后给交易所授权（会发链上交易、花 gas）\n\
+  lab-report                三组模拟的成绩（只读）\n\
+  lab-export <目录>         把三组模拟的记录导出成 CSV，连同一份完整副本\n\
+  lab-compare <副本一> <副本二>  两台机器各跑一份模拟时，比同一条行情谁先收到\n\
   version                   版本号";
 
 /// 等号后面的值：带引号的取引号里面的；没带引号的，空白加 `#` 起是注释。
@@ -279,6 +282,29 @@ pub fn next_cancel(env: &Env) -> Done {
     let rows = if c.db.exists() { records(&open_ledger(&c.db)?)?.0 } else { vec![] };
     let next = rows.iter().filter(|p| p.phase == Phase::Active && p.cancel_ms > now).map(|p| p.cancel_ms).min();
     println!("{}", next.map_or(-1, |t| (t - now) / 1000));
+    Ok(())
+}
+
+pub fn lab_report(env: &Env) -> Done {
+    let db = Config::load(env).lab.db;
+    if !db.exists() {
+        return Err(format!("还没有模拟账本（{}）：在控制台“三组模拟”页打开，或者在配置里写 LAB=on", db.display()));
+    }
+    println!("{}", crate::lab::view::text(None, &db, Clock::system().now_ms()));
+    Ok(())
+}
+
+pub fn lab_export(env: &Env, dir: &Path) -> Done {
+    let db = Config::load(env).lab.db;
+    if !db.exists() {
+        return Err(format!("还没有模拟账本（{}）", db.display()));
+    }
+    crate::lab::view::export(&db, dir)?.iter().for_each(|f| println!("✅ {f}"));
+    Ok(())
+}
+
+pub fn lab_compare(a: &Path, b: &Path) -> Done {
+    println!("{}", crate::lab::view::compare(a, b)?);
     Ok(())
 }
 

@@ -94,8 +94,23 @@ fn login(at: SocketAddr, password: &str) -> (String, String) {
 #[test]
 fn nothing_is_shown_before_signing_in() {
     let c = console(&[]);
-    let paths =
-        ["me", "overview", "events", "markets", "unplaced", "orders", "review", "risk", "limits", "latency", "health", "logs", "settings"];
+    let paths = [
+        "me",
+        "overview",
+        "events",
+        "markets",
+        "unplaced",
+        "orders",
+        "review",
+        "risk",
+        "limits",
+        "latency",
+        "health",
+        "logs",
+        "settings",
+        "lab",
+        "lab/rounds",
+    ];
     for p in paths {
         assert_eq!(call(c.at, "GET", &format!("/api/{p}"), &[], "").status, 401, "{p}");
     }
@@ -310,4 +325,32 @@ fn the_health_check_tells_when_the_ledger_cannot_be_written() {
     c.r.wait("报不健康", 10, || call(c.at, "GET", "/healthz", &[], "").status == 503);
     c.r.eng().store.break_writes(false);
     c.r.wait("恢复", 10, || call(c.at, "GET", "/healthz", &[], "").status == 200);
+}
+
+#[test]
+fn the_simulation_page_answers_while_it_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lab.sqlite3").display().to_string();
+    let db: &'static str = Box::leak(db.into_boxed_str());
+    let c = console(&[("LAB_DB", db), ("LAB_API_KEY", "lab-secret-key-654321")]);
+    let (cookie, csrf) = login(c.at, "viewer-password-1");
+    let get = |p: &str| call(c.at, "GET", p, &[("cookie", &cookie)], "");
+    let page = get("/api/lab");
+    let v = page.json();
+    assert_eq!((v["on"].as_bool(), v["running"].as_bool(), v["past"].is_null()), (Some(false), Some(false), true), "{}", page.body);
+    assert_eq!((v["rules"]["a"].as_u64(), v["rules"]["c"].as_u64()), (Some(48), Some(47)));
+    assert!(!page.body.contains("lab-secret-key") && !get("/api/settings").body.contains("lab-secret-key"), "Key 不能出现在页面里");
+    assert_eq!(get("/api/lab/rounds?grp=B&scene=strict").json()["total"], json!(0));
+    assert_eq!(get("/api/lab/rounds?grp=X&scene=strict").status, 400);
+    // 只读账号打不开、改不了
+    let body = json!({"changes": {"LAB": "on"}, "confirm": true}).to_string();
+    let change = |cookie: &str, csrf: &str, body: &str| {
+        call(c.at, "POST", "/api/settings/apply", &[("cookie", cookie), ("x-csrf", csrf), ("content-type", "application/json")], body)
+    };
+    assert_eq!(change(&cookie, &csrf, &body).status, 403);
+    let (cookie, csrf) = login(c.at, "admin-password-1");
+    let bad = change(&cookie, &csrf, &json!({"changes": {"LAB_SHARES": "一点点"}, "confirm": true}).to_string());
+    assert!(bad.status == 400 && bad.body.contains("LAB_SHARES"), "{}", bad.body);
+    // 填错参数不影响实盘：没有进安全模式
+    assert!(c.r.eng().live().config.safe.is_empty());
 }

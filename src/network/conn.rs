@@ -363,7 +363,11 @@ async fn tunnel(p: &Proxy, host: &str, port: u16, nth: usize) -> io::Result<TcpS
     Ok(s)
 }
 
-static TLS: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
+static TLS: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| tls_config(&[b"h2", b"http/1.1"]));
+/// WebSocket 用：只谈 HTTP/1.1。
+static TLS_H1: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| tls_config(&[b"http/1.1"]));
+
+fn tls_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
@@ -375,9 +379,9 @@ static TLS: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
         .expect("TLS 版本")
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Arc::new(config)
-});
+}
 
 enum Sender {
     H2(http2::SendRequest<Body>),
@@ -461,8 +465,25 @@ async fn open(ep: &Endpoint, nth: usize, beat: Beat) -> io::Result<Conn> {
     tokio::time::timeout(CONNECT_TIMEOUT, work).await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "建立连接超时")))
 }
 
-trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
+pub trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
+
+/// 建一条只跑 HTTP/1.1 的连接（经代理、TLS 都办好），给 WebSocket 用。
+pub async fn plain(ep: &Endpoint, nth: usize) -> io::Result<Box<dyn Io>> {
+    let work = async {
+        let tcp = match &ep.proxy {
+            Some(p) => tunnel(p, &ep.host, ep.port, nth).await?,
+            None => dial(&ep.host, ep.port, nth).await?,
+        };
+        let metered = Metered { io: tcp, meter: Arc::default() };
+        if ep.scheme != Scheme::Https {
+            return Ok(Box::new(metered) as Box<dyn Io>);
+        }
+        let name = ServerName::try_from(ep.host.clone()).map_err(io::Error::other)?;
+        Ok(Box::new(tokio_rustls::TlsConnector::from(TLS_H1.clone()).connect(name, metered).await?) as Box<dyn Io>)
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, work).await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "建立连接超时")))
+}
 
 /// 一次请求走哪条连接。
 #[derive(Default, Debug)]

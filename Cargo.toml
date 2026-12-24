@@ -46,6 +46,7 @@ secp256k1 = { version = "0.31", features = ["recovery", "global-context"] }
 alloy-primitives = { version = "1", default-features = false, features = ["std"] }
 alloy-sol-types = { version = "1", default-features = false, features = ["std"] }
 sha2 = "0.10"
+sha1 = "0.10"
 scrypt = { version = "0.11", default-features = false }
 hex = "0.4"
 base64 = "0.22"
