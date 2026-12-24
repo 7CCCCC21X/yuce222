@@ -92,5 +92,14 @@ PY
   for _ in 1 2 3 4 5; do
     curl -o /dev/null -sS --max-time 8 -w "%{time_connect} %{time_appconnect} %{time_starttransfer}\n" "https://$host/v1/markets?first=1" 2>/dev/null
   done | awk -v h="$host" '{c+=$1; t+=$2; f+=$3; n++} END {if (n) printf "%s：TCP 连接 %.0f 毫秒，TLS 完成 %.0f 毫秒，首字节 %.0f 毫秒（平均，含新建连接；程序用长连接，只有最后一段）\n", h, c/n*1000, t/n*1000, f/n*1000; else print h"：连不上"}'
+  echo "—— 三组模拟要连的地址（不开模拟就不用管）"
+  for url in data-api.binance.vision/api/v3/time data-stream.binance.vision/ ws.predict.fun/; do
+    read -r code tls < <(curl -o /dev/null -sS --max-time 8 -w '%{http_code} %{time_appconnect}\n' "https://$url" 2>/dev/null)
+    case "$url:${code:-000}" in
+      *:000) echo "${url%%/*}：连不上" ;;
+      data-api*:403 | data-api*:451) echo "${url%%/*}：不给用（HTTP $code），多半是地区限制：B、C 两组会没有行情" ;;
+      *) echo "${url%%/*}：连得上（TLS 完成 $(awk -v t="$tls" 'BEGIN {printf "%.0f", t * 1000}') 毫秒）" ;;
+    esac
+  done
 fi
 exit $BAD
