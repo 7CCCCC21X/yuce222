@@ -129,8 +129,12 @@ impl Reader {
     }
 
     /// 一个市场的盘口。模拟挂单时用它代替下单请求：走一个真实的来回，拿到“单子到达时”的盘口。
+    /// 还没人挂过单的市场，这个接口回 404（测试网 2026-12-24 就是这样）：当作空盘口。
     pub async fn book(&self, id: &str, yes_up: bool) -> Result<Book, Miss> {
-        let v = self.data(&format!("/v1/markets/{}/orderbook", segment(id)), Class::Normal, Duration::from_secs(4)).await?;
+        let v = match self.data(&format!("/v1/markets/{}/orderbook", segment(id)), Class::Normal, Duration::from_secs(4)).await {
+            Err(Miss::Missing) => return Ok(Book::empty(self.clock.now_ms())),
+            other => other?,
+        };
         Book::parse(&v, yes_up, self.clock.now_ms()).ok_or_else(|| Miss::Failed("盘口读不懂".into()))
     }
 

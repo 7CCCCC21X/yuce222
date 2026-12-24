@@ -346,3 +346,18 @@ fn a_crash_inside_the_simulation_picks_up_where_it_left() {
     b.against_the_floor();
     b.no_orders();
 }
+
+#[test]
+fn a_market_nobody_has_quoted_yet_has_an_empty_book() {
+    use preopen::lab::world::{Group, Scene};
+    let b = Bench::new(40.0, &[]);
+    let start = NOON + 10 * M;
+    // 还没人挂过单的市场，单场盘口接口回 404：不是出错，是空的
+    b.run_to(start - 320_000);
+    b.r.sim.fault("book", Fault::Status(404, "not_found"), 1);
+    b.run_to(start - 290_000);
+    let s = b.r.eng().lab.session().unwrap();
+    let st = s.st.lock();
+    let twin = st.rounds[&start].stake(Group::Twin, Scene::Strict);
+    assert!(twin.orders.len() == 2 && twin.orders.iter().all(|o| o.ahead == 0) && twin.note.is_empty(), "{twin:?}");
+}
