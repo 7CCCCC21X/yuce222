@@ -358,8 +358,12 @@ pub fn text(eng: Option<&Engine>, path: &Path, now: i64) -> String {
 pub fn export(path: &Path, dir: &Path) -> Result<Vec<String>, String> {
     let c = open_read(path)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("建不了目录 {}：{e}", dir.display()))?;
+    // 账本所在的目录里可能还有别的账本（测试网、正式网各一份），导出的副本会把它盖掉
+    let home = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if dir.canonicalize().ok() == home.canonicalize().ok() {
+        return Err(format!("{} 是账本所在的目录：导出换一个单独的目录，比如 {}", dir.display(), home.join("lab-export").display()));
+    }
     let whole = dir.join("lab.sqlite3");
-    apart(path, &whole)?;
     let mut done = vec![];
     let mut write = |name: &str, head: &str, rows: Vec<Vec<String>>| -> Result<(), String> {
         let cell = |t: &String| if t.contains([',', '"', '\n']) { format!("\"{}\"", t.replace('"', "\"\"")) } else { t.clone() };
@@ -613,9 +617,9 @@ mod tests {
         for own in [dir.path().to_path_buf(), dir.path().join("./x/.."), link] {
             std::fs::create_dir_all(dir.path().join("x")).unwrap();
             let why = export(&path, &own).unwrap_err();
-            assert!(why.contains("就是正在用的模拟账本"), "{why}");
+            assert!(why.contains("是账本所在的目录"), "{why}");
         }
-        assert!(copy(&path, &path, true).is_err() && copy(&path, &path, false).is_err());
+        assert!([true, false].iter().all(|all| copy(&path, &path, *all).unwrap_err().contains("就是正在用的模拟账本")));
         assert_eq!(rows(&path), 1);
         // 别的目录：能导出、能再导出一次盖上去，不留半份
         let out = dir.path().join("导出");

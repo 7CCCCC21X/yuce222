@@ -8,6 +8,8 @@ BIN=/opt/$APP/current/$APP
 CONF=/etc/$APP/preopen.env
 SECRETS=/etc/$APP/secrets
 [ "$(id -u)" = 0 ] || { echo "要用 root 运行：sudo $APP $*" >&2; exit 1; }
+# 导出、备份写出来的文件只给服务账户自己读，和服务本身一样
+umask 077
 case "${1:-}" in
   run) echo "启动请用：sudo systemctl start $APP" >&2; exit 1 ;;
   secret)
