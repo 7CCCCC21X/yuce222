@@ -88,29 +88,38 @@ def replay(orders, scene, start, trades, path, facing):
     for o in orders:
         cut = o["gone"] if scene == "strict" else o["pulled"]
         queue.append({"live": o["live"], "off": min(cut, end) if cut else end, "ahead": int(o["ahead"]), "left": int(o["shares"]),
-                      "before": (o["live"], int(o["ahead"])), "fills": []})
+                      "held": 0, "before": (o["live"], int(o["ahead"])), "fills": []})
     # 同一刻先算成交，再看对面撞上来的，最后看我们这一档的量
     events = [(at, 0, level, deeper) for at, level, deeper in sweeps] + [(at, 1, int(n), 0) for at, n, _ in facing]
     if scene == "loose":
         events += [(at, 2, int(n), 0) for at, n in path]
-    met = 0                                 # 对面现在挂着的量里，已经和我们成交掉的
+    for o in orders:                        # 挂上前一刻才停在那里、挂上以后才收到的：从挂上那一刻起就撞上了
+        there = [int(n) for at, n, _ in facing if at <= o["live"]]
+        if there and there[-1]:
+            events.append((o["live"] + 1, 1, there[-1], 0))
+    now, met, faced = 0, 0, -10**18         # 对面现在挂着多少、其中已经和我们成交掉的、最近一次还挂着的时刻
     for at, kind, x, deeper in sorted(events, key=lambda e: (e[0], e[1])):
         here = [q for q in queue if q["live"] < at <= q["off"]]
         if kind == 0:
+            # 对面停在这个价时，我们这一档不可能还有别人：这时扫到的，是它停下来之前先吃掉的，算在原来排着的人头上
+            early = x and (now or at <= faced + SLACK)
             whole = x + deeper              # 这一笔还没分掉的量
             for i, q in enumerate(here):
+                line = "held" if early and not q["ahead"] else "ahead"   # 前面还有人的是那之后才挂的，照常算
                 # 扫穿了这一档：排在前面的不会比这一档被吃掉的还多
-                others = min(q["ahead"], x) if deeper else q["ahead"]
+                others = min(q[line], x) if deeper else q[line]
                 got = 0 if any(p["left"] for p in here[:i]) else min(q["left"], max(0, whole - others))
-                q["ahead"] = max(0, others - whole)
+                q[line] = max(0, others - whole)
                 if got:
                     q["left"] -= got
                     whole -= got
                     q["fills"].append((at, got, False))
         elif kind == 1:
-            met = min(met, x)
+            faced = at if now or x else faced
+            now, met = x, min(met, x)
             for q in here if x else []:
-                q["ahead"] = 0              # 对面能停在这个价：我们这一档上没有别人了
+                if q["ahead"]:              # 对面能停在这个价：我们这一档上没有别人了
+                    q["held"], q["ahead"] = q["ahead"], 0
                 got = min(q["left"], x - met)
                 if got:
                     q["left"] -= got

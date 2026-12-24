@@ -22,7 +22,7 @@ pub mod world;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,6 +100,9 @@ pub struct Session {
     /// 自己的账户：算 Q 时剔除。
     own: Vec<settings::Address>,
     pub started: i64,
+    /// 测试用：让其中一路崩掉。
+    #[doc(hidden)]
+    pub crash: AtomicBool,
 }
 
 impl Session {
@@ -141,6 +144,7 @@ impl Session {
             full: Mutex::default(),
             own,
             started: now,
+            crash: AtomicBool::new(false),
             set,
             eng: eng.clone(),
         });
@@ -296,6 +300,11 @@ async fn back_up(s: &Session, now: i64) {
 /// 常驻循环：开着就跑，关了、改了规则就重来。
 pub async fn run(eng: Arc<Engine>) {
     let lab = &eng.lab;
+    // 上一次是崩掉的：它还占着账本，先放开。不再存它内存里的东西，账本里有上一次存好的
+    if let Some(old) = lab.now.swap(None) {
+        tracing::warn!("三组模拟中途出错，从账本里上一次存的接着来");
+        old.db.close();
+    }
     let mut told = String::new();
     while !eng.stopping() {
         let live = eng.live();

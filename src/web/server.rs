@@ -376,17 +376,19 @@ async fn lab_file(State(web): State<Shared>, Extension(s): Extension<Session>, q
         if all { "all-" } else { "" },
         if set.node.is_empty() { String::new() } else { format!("{}-", set.node) }
     );
-    let ready = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64), String> {
+    // 名额跟着干活的线程走：页面关了，这份没做完也不放下一个进来
+    let ready = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let db = set.db;
-        let size = std::fs::metadata(&db).map_err(|_| "还没有模拟账本：先开始模拟".to_string())?.len();
-        super::system::room_for(&db, size)?;
+        if !db.exists() {
+            return Err("还没有模拟账本：先开始模拟".into());
+        }
         let temp = Temp(db.with_extension("download.tmp"));
         crate::lab::view::copy(&db, &temp.0, all)?;
         let read = || std::fs::File::open(&temp.0).and_then(|f| Ok((f.metadata()?.len(), f)));
         // 打开以后就从目录里删掉：传到一半断了也不会留下垃圾
-        read().map(|(n, f)| (f, n)).map_err(|e| format!("副本读不了：{e}"))
+        read().map(|(n, f)| (f, n, turn)).map_err(|e| format!("副本读不了：{e}"))
     });
-    let (file, size) = match ready.await {
+    let (file, size, turn) = match ready.await {
         Ok(Ok(x)) => x,
         Ok(Err(e)) => return say(StatusCode::CONFLICT, e),
         Err(_) => return say(StatusCode::INTERNAL_SERVER_ERROR, "副本没做出来"),
@@ -407,7 +409,7 @@ async fn lab_file(State(web): State<Shared>, Extension(s): Extension<Session>, q
 
 /// 传上另一台机器的对比文件，和本机的比同一条消息谁先收到。
 async fn lab_compare(State(web): State<Shared>, req: Request) -> Response {
-    let Ok(_turn) = web.files.clone().try_acquire_owned() else {
+    let Ok(turn) = web.files.clone().try_acquire_owned() else {
         return say(StatusCode::TOO_MANY_REQUESTS, "正在处理另一份文件，稍后再试");
     };
     let db = web.eng().live().config.lab.db.clone();
@@ -435,7 +437,11 @@ async fn lab_compare(State(web): State<Shared>, req: Request) -> Response {
     if let Err(e) = got.await {
         return say(StatusCode::BAD_REQUEST, e);
     }
-    match tokio::task::spawn_blocking(move || crate::lab::view::compare(&db, &temp.0)).await {
+    let work = move || {
+        let _turn = turn; // 页面关了也要比完才放下一个进来
+        crate::lab::view::compare(&db, &temp.0)
+    };
+    match tokio::task::spawn_blocking(work).await {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(e)) => say(StatusCode::BAD_REQUEST, e),
         Err(_) => say(StatusCode::INTERNAL_SERVER_ERROR, "没比出来"),

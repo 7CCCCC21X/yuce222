@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use super::links::{self, Feed};
-use super::stats::{same_rounds, score, verdict, Guess, Hits, Sum, DAYS};
+use super::stats::{score, shared, verdict, Guess, Hits, Score, Sum, DAYS};
 use super::world::{cents_of, Group, Holding, Order, Scene, NEAR_S};
 use super::Session;
 use crate::engine::Engine;
@@ -179,11 +179,11 @@ fn history(path: &Path, run: i64, now: i64) -> Result<Value, String> {
             for (i, s) in Scene::ALL.into_iter().enumerate() {
                 let list = sums(&c, run, cycle, g, s)?;
                 let sc = score(&list);
-                // B、C 和同时点对照比回撤，只比自己有成交的那些场次
-                let base = matches!(g, Group::B | Group::C).then(|| score(&same_rounds(&twin[i], &list)));
-                let (level, words) = verdict(&sc, base.as_ref(), full);
-                one[s.key()] = json!({"score": sc, "level": level, "verdict": words,
-                    "base": base.map(|b| json!({"filled": b.filled, "pnl": b.pnl, "drawdown": b.drawdown, "drawdown_rate": b.drawdown_rate}))});
+                // B、C 和同时点对照比回撤，只比两边都有成交的场次
+                let both = matches!(g, Group::B | Group::C).then(|| shared(&list, &twin[i]));
+                let (level, words) = verdict(&sc, both.as_ref(), full);
+                let brief = |b: &Score| json!({"filled": b.filled, "pnl": b.pnl, "drawdown": b.drawdown, "drawdown_rate": b.drawdown_rate});
+                one[s.key()] = json!({"score": sc, "level": level, "verdict": words, "both": both.map(|b| [brief(&b.0), brief(&b.1)])});
                 if g == Group::Twin {
                     twin[i] = list;
                 }
@@ -478,6 +478,8 @@ fn apart(from: &Path, to: &Path) -> Result<(), String> {
 /// 先写临时文件，写好了才换上。
 pub fn copy(from: &Path, to: &Path, all: bool) -> Result<(), String> {
     apart(from, to)?;
+    let size = std::fs::metadata(from).map_err(|e| format!("模拟账本读不了：{e}"))?.len();
+    crate::web::system::room_for(to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")), size)?;
     let mut name = to.as_os_str().to_owned();
     name.push(".part");
     let part = std::path::PathBuf::from(name);

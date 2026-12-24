@@ -5,6 +5,7 @@
     "dockerfilePath": "deploy/railway/Dockerfile"
   },
   "deploy": {
+    "startCommand": "start",
     "restartPolicyType": "ALWAYS",
     "overlapSeconds": 0,
     "drainingSeconds": 45

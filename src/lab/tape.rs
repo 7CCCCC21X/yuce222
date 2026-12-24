@@ -401,6 +401,8 @@ struct Line<'a> {
     /// 前面还排着多少别人的量。
     ahead: u128,
     left: u128,
+    /// 对面撞上来、说明前面已经没人了的时候，原来还排着多少。
+    held: u128,
     fills: Vec<Fill>,
     /// 上一次看到的盘口：（时刻, 量）。
     before: (i64, u128),
@@ -447,35 +449,54 @@ pub fn replay(orders: &[Rest], trades: &[Trade], facing: &[(i64, u128, i64)], pa
     };
     let mut events: Vec<(i64, u8, Event)> = list.iter().map(|s| (s.at, 0, Event::Sweep(s))).collect();
     events.extend(facing.iter().map(|(at, size, seen)| (*at, 1, Event::Facing(*size, *seen))));
+    for o in orders {
+        // 挂上前一刻才停在那里、挂上以后才收到的：从挂上那一刻起就撞上了
+        if let Some((_, size, seen)) = facing.iter().take_while(|f| f.0 <= o.live).last().filter(|f| f.1 > 0) {
+            events.push((o.live + 1, 1, Event::Facing(*size, *seen)));
+        }
+    }
     events.extend(path.unwrap_or(&[]).iter().map(|(at, size)| (*at, 2, Event::Level(*size))));
     events.sort_by_key(|e| (e.0, e.1));
 
-    let mut lines: Vec<Line> =
-        orders.iter().map(|o| Line { rest: o, ahead: o.ahead, left: o.shares, fills: vec![], before: (o.live, o.ahead) }).collect();
-    // 对面现在挂着的量里，已经和我们成交掉的
-    let mut met = 0;
+    let mut lines: Vec<Line> = orders
+        .iter()
+        .map(|o| Line { rest: o, ahead: o.ahead, left: o.shares, held: 0, fills: vec![], before: (o.live, o.ahead) })
+        .collect();
+    // 对面现在挂着多少、其中已经和我们成交掉的；最近一次还挂着是什么时候
+    let (mut facing, mut met, mut faced) = (0, 0, i64::MIN);
     for (at, _, e) in events {
         let here = lines.iter_mut().filter(|l| l.on(at));
         match e {
             Event::Sweep(s) => {
+                // 对面的单停在这个价时，我们这一档上不可能有别人的单。这时还扫到了，说明是它停下来之前先吃掉的那部分，
+                // 只是撮合时刻记得晚一点：要算在原来排着的人头上，不能再给我们一遍
+                let early = s.level > 0 && (facing > 0 || at <= faced.saturating_add(SLACK_MS));
                 // 这一笔里还没分掉的量：自己前面的单吃掉多少，就少多少
                 let mut whole = s.level + s.deeper;
                 let mut full = true;
                 for l in here {
+                    // 前面还排着人的，是那之后才挂上的单：照常算
+                    let early = early && l.ahead == 0;
+                    let queue = if early { l.held } else { l.ahead };
                     // 扫到了更深的档：这一档别人的量一定已经全部吃完，更深那部分本来会先轮到我们
-                    let others = if s.deeper > 0 { l.ahead.min(s.level) } else { l.ahead };
+                    let others = if s.deeper > 0 { queue.min(s.level) } else { queue };
                     let got = if full { whole.saturating_sub(others).min(l.left) } else { 0 };
-                    l.ahead = others.saturating_sub(whole);
+                    *(if early { &mut l.held } else { &mut l.ahead }) = others.saturating_sub(whole);
                     whole -= got;
                     l.fill(at, s.seen, got, false);
                     full &= l.left == 0;
                 }
             }
             Event::Facing(size, seen) => {
-                met = size.min(met);
+                if facing > 0 || size > 0 {
+                    faced = at;
+                }
+                (facing, met) = (size, size.min(met));
                 for l in here.filter(|_| size > 0) {
                     // 对面的单能停在这个价，说明我们这一档上已经没有别人了
-                    l.ahead = 0;
+                    if l.ahead > 0 {
+                        (l.held, l.ahead) = (l.ahead, 0);
+                    }
                     let got = (size - met).min(l.left);
                     met += got;
                     l.fill(at, seen, got, true);
@@ -604,8 +625,43 @@ mod tests {
         // 两张自己的单在同一档：先到先得
         let later = Rest { live: 1_500, ..rest(51, 10, 0) };
         assert_eq!(go(&[rest(51, 20, 0), later], &[], &[(2_000, 26)], None), [vec![(2_000, 20, true)], vec![(2_000, 6, true)]]);
-        // 撞过以后前面就没人了：接着扫过来的先轮到我们
-        assert_eq!(go(&[o], &[sweep(3_000, &[(51, 4)])], &[(2_000, 1), (2_500, 0)], None), [[(2_000, 1, true), (3_000, 4, false)]]);
+        // 撞过以后前面就没人了：过一会儿再扫过来的先轮到我们
+        assert_eq!(go(&[o], &[sweep(4_100, &[(51, 4)])], &[(2_000, 1), (2_500, 0)], None), [[(2_000, 1, true), (4_100, 4, false)]]);
+        // 挂上前一刻才停在那里、挂上以后才收到的：从挂上那一刻起算；又撤走了的不算
+        assert_eq!(go(&[o], &[], &[(990, 15)], None), [[(1_001, 15, true)]]);
+        assert_eq!(go(&[o], &[], &[(980, 15), (990, 0)], None), [vec![]]);
+    }
+
+    #[test]
+    fn a_taker_that_eats_the_queue_and_then_rests_counts_once() {
+        // 买跌 49¢ × 37 到了：先吃掉排在我们前面的 25 份买涨 51¢，剩下 12 份停在盘口上。轮到我们的只有 12 份。
+        // 成交的时刻和盘口的时刻不是一个钟写的，差几毫秒、谁先谁后都不能多算
+        let o = rest(51, 40, 25);
+        for late in [-1_500, -300, -1, 0, 1, 3, 300, 1_400] {
+            for path in [None, Some(vec![(2_000, 0u128)])] {
+                let got = replay(&[o], &[sweep(2_000 + late, &[(51, 25)])], &[(2_000, 12 * ONE, 2_050)], path.as_deref());
+                let sum: u128 = got[0].0.iter().map(|f| f.shares).sum();
+                assert_eq!(sum, 12 * ONE, "成交记晚了 {late} 毫秒：{:?}", got[0].0);
+                // 停了 200 毫秒就被别人吃掉的也一样
+                let gone = [(2_000, 12 * ONE, 2_050), (2_200, 0, 2_250)];
+                let got = replay(&[o], &[sweep(2_000 + late, &[(51, 25)])], &gone, path.as_deref());
+                assert_eq!(got[0].0.iter().map(|f| f.shares).sum::<u128>(), 12 * ONE, "{late}");
+            }
+        }
+        // 前面本来就没人：吃的是排在我们后面的，那 25 份该先轮到我们
+        let first = rest(51, 40, 0);
+        for late in [-1, 0, 5] {
+            let got = replay(&[first], &[sweep(2_000 + late, &[(51, 25)])], &[(2_000, 12 * ONE, 2_050)], None);
+            assert_eq!(got[0].0.iter().map(|f| f.shares).sum::<u128>(), 37 * ONE, "{late}");
+        }
+        // 对面走了以后才挂上的单，前面又有别人排着：照常排队，不能当成前面没人
+        let later = Rest { live: 2_400, ..rest(51, 40, 30) };
+        let gone = [(2_000, 12 * ONE, 2_050), (2_200, 0, 2_250)];
+        let got = replay(&[o, later], &[sweep(3_000, &[(51, 8)])], &gone, None);
+        assert_eq!((got[1].0.len(), got[1].1), (0, 22 * ONE));
+        // 对面停着的时候有人往更深处卖：真实的单先碰到我们
+        let got = replay(&[o], &[sweep(9_000, &[(50, 9)])], &[(2_000, 12 * ONE, 2_050)], None);
+        assert_eq!(got[0].0.iter().map(|f| (f.shares / ONE) as u64).collect::<Vec<_>>(), [12, 9]);
     }
 
     #[test]

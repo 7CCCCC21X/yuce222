@@ -440,7 +440,7 @@ function labScore(o, q, names, past) {
       h("p", { className: "small dim" }, scene === "strict" ? "保守：挂上那一刻同价的量全排在自己前面，只有真扫过这一档的成交才往前挪；撤单确认之前都可能成交。" : "宽松：盘口上这一档减少的量里，成交解释不了的都当作前面的人撤了单、位置让给自己；撤单一发出就算撤掉。"),
       table(["", ...LAB.map(k => ">" + names[k])], [
         row("结算毛利", x => money(x.pnl), "胜方派彩减两侧总成本"), row("去掉最好的一天", x => money(x.without_best)), row("最差单场", x => x.worst ? money(x.worst[0]) : "—"),
-        row("最大回撤", (x, y) => [usd(x.drawdown), h("div", { className: "small dim" }, "买入的 " + pct(x.drawdown_rate)), y[scene].base?.filled > 0 && h("div", { className: "small dim" }, "对照同样场次 " + pct(y[scene].base.drawdown_rate))]), row("累计买入", x => usd(x.cost)),
+        row("最大回撤", (x, y) => [usd(x.drawdown), h("div", { className: "small dim" }, "买入的 " + pct(x.drawdown_rate)), y[scene].both?.[1].filled > 0 && h("div", { className: "small dim" }, `两边都成交的 ${count(y[scene].both[1].filled)} 场里：${pct(y[scene].both[0].drawdown_rate)}，对照 ${pct(y[scene].both[1].drawdown_rate)}`)]), row("累计买入", x => usd(x.cost)),
         row("成交场 / 挂过的场", x => `${count(x.filled)} / ${count(x.placed)}`), row("成交份数占挂出", x => pct(x.fill_rate)), row("赢 / 输", x => `${count(x.wins)} / ${count(x.losses)}`),
         row("两侧都成交 / 只成交一侧", x => `${count(x.both)} / ${count(x.single)}`), row("可配对份额", x => pct(x.paired_share)), row("配对毛利", x => money(x.paired_pnl)), row("方向仓毛利", x => money(x.rest_pnl)),
         row("未配对峰值", x => [usd(x.unpaired_usd), h("div", { className: "small dim" }, x.unpaired_shares + " 份")], "同一时刻没配上对的仓位"), row("撤单后成交", x => x.late_fills ? `${x.late_shares} 份 / ${x.late_fills} 笔` : "没有"), row("其中撞价成交", x => n(x.quoted_shares) > 0 ? `${x.quoted_shares} 份` : "没有", "对面后来的报价正好和我们凑成 100¢，公开成交里看不到"), row("返佣预估", x => usd(x.rebate), "单列，不在毛利里"),

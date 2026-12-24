@@ -32,6 +32,8 @@ const HOT_LEAST_MS: i64 = 1_000;
 const AHEAD_OF_CHECK_MS: i64 = 1_500;
 /// 往回多读一段：上链慢、收录晚的也能补上。
 const OVERLAP_MS: i64 = 20_000;
+/// 开场前撮合的成交，最晚这个时候也该上链了。
+const LATE_CHAIN_MS: i64 = 60_000;
 /// 远处的场次多久看一次盘口；推送断了时，近处的多久看一次。
 const FAR_MS: i64 = 60_000;
 const FALLBACK_MS: i64 = 5_000;
@@ -196,6 +198,7 @@ pub async fn snapshots(s: Arc<Session>) {
     let mut far_at = 0;
     loop {
         s.clock.sleep_ms(FALLBACK_MS).await;
+        assert!(!s.crash.load(std::sync::atomic::Ordering::Relaxed), "测试：模拟的一路崩了");
         let now = s.now();
         let near_due = s.links.outage(Feed::Book, now).is_some_and(|(ms, _)| ms > FALLBACK_MS || s.set.predict_ws.is_empty());
         let far_due = now - far_at >= FAR_MS;
@@ -432,15 +435,16 @@ impl Session {
         }
     }
 
-    /// 把开场前的成交从头到尾读全，重算一遍作数。这一场已经不在了时返回假。
-    async fn read_all(&self, start: i64) -> Result<bool, Miss> {
+    /// 把开场前撮合的成交从头到尾读全，重算一遍作数；`until`：看到什么时候上链的为止。这一场已经不在了时返回假。
+    async fn read_all(&self, start: i64, until: i64) -> Result<bool, Miss> {
         let Some((id, v2, tokens, from)) =
             self.st.lock().rounds.get(&start).map(|r| (r.market.clone(), r.v2, r.tokens.clone(), self.first_needed(r)))
         else {
             return Ok(false);
         };
         let asked = self.now();
-        let list = self.reader.matches(&id, v2, &tokens, from, Some(start + FINISH_MS), Class::Low).await?;
+        let mut list = self.reader.matches(&id, v2, &tokens, from, Some(until), Class::Low).await?;
+        list.retain(|t| t.at < start); // 开场以后的用不上
         let mut st = self.st.lock();
         let Some(r) = st.rounds.get_mut(&start) else { return Ok(false) };
         if !r.done {
@@ -465,7 +469,7 @@ impl Session {
     async fn finish(&self, start: i64) -> bool {
         let began = self.now();
         loop {
-            match self.read_all(start).await {
+            match self.read_all(start, start + FINISH_MS).await {
                 Ok(there) => return there,
                 Err(e) if self.now() - began > 6 * HOUR_MS => {
                     tracing::warn!("三组模拟：{start} 这一场的成交一直读不全（{}），作废", String::from(e));
@@ -506,8 +510,8 @@ impl Session {
             if let Ok(m) = self.reader.market(&id).await {
                 let known = resolution(&m).filter(|_| settled(str_of(&m, "status")));
                 if let Some(o) = known.and_then(|r| Outcome::of(r, sets[0], sets[1])) {
-                    // 临结算前再读一遍：收录得特别晚的成交这时也有了
-                    if self.read_all(start).await.is_ok() {
+                    // 临结算前再读一遍：上链、收录得特别晚的成交这时也有了
+                    if self.read_all(start, start + LATE_CHAIN_MS).await.is_ok() {
                         return self.drop_round(start, Some(o));
                     }
                 }

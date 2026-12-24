@@ -321,3 +321,28 @@ fn a_hanging_answer_and_late_records_are_dealt_with() {
     b.against_the_floor();
     b.no_orders();
 }
+
+#[test]
+fn a_crash_inside_the_simulation_picks_up_where_it_left() {
+    use preopen::lab::world::{Group, Scene};
+    let b = Bench::new(40.0, &[]);
+    let start = NOON + 15 * M;
+    b.run_to(start - 285_000);
+    let lab = || b.r.eng().lab.session();
+    let first = lab().expect("在跑");
+    let mine = |s: &preopen::lab::Session| s.st.lock().rounds[&start].stake(Group::Twin, Scene::Strict).orders.clone();
+    let before = mine(&first);
+    assert_eq!(before.len(), 2);
+    // 其中一路崩了：自己重新开始，接着同一轮、同样的模拟单，不会因为账本还被上一次占着就再也起不来
+    first.crash.store(true, Ordering::Relaxed);
+    b.r.wait("重新跑起来", 20, || lab().is_some_and(|s| !std::sync::Arc::ptr_eq(&s, &first)));
+    let place = |o: &[preopen::lab::world::Order]| o.iter().map(|o| (o.side, o.sent, o.live, o.ahead)).collect::<Vec<_>>();
+    assert_eq!(place(&mine(&lab().unwrap())), place(&before));
+    b.run_to(start + 12 * M);
+    b.settle();
+    assert_eq!(b.count("SELECT COUNT(*) FROM runs"), 1);
+    assert_eq!(place(&b.orders("A2", "strict")[&start].0), place(&before));
+    b.recheck();
+    b.against_the_floor();
+    b.no_orders();
+}

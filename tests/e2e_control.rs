@@ -393,13 +393,16 @@ fn a_cancel_held_up_by_the_limit_is_sent_again_soon_and_counted() {
     let r = Rig::new(Opts { at: NOON - 2_000, speed: 60.0, lag_ms: 3_000, ahead_min: 10, env: env(&[("PREOPEN_AHEAD_MINUTES", "10")]) });
     let s = slug(start);
     r.wait("挂上", 10, || r.pair(&s).is_some_and(|p| p.placed_ms > 0));
-    r.until(start - 21_000);
-    r.sim.fault("remove", Fault::Status(429, "too_many_requests"), 2);
-    r.wait("撤掉", 20, || r.sim.open_on(&s).is_empty());
-    assert!(r.clock.now_ms() < start - 12_000, "被限流两次也在到期前撤掉，剩 {} 毫秒", start - r.clock.now_ms());
+    // 早点设好：60 倍速下一秒只有 17 毫秒，机器一忙，撤单会赶在前面
+    r.until(start - 70_000);
     use preopen::metrics::Stage;
     let m = r.eng().metrics.clone();
-    r.wait("晚撤成的也算进统计", 5, || m.count(Stage::CancelDone) >= 1);
+    let had = m.count(Stage::CancelDone); // 前一场正常撤的已经记过了，等的是自己这一场
+    r.sim.fault("remove", Fault::Status(429, "too_many_requests"), 2);
+    r.until(start - 20_000);
+    r.wait("撤掉", 20, || r.sim.open_on(&s).is_empty());
+    assert!(r.clock.now_ms() < start - 12_000, "被限流两次也在到期前撤掉，剩 {} 毫秒", start - r.clock.now_ms());
+    r.wait("晚撤成的也算进统计", 5, || m.count(Stage::CancelDone) > had);
     // 60 倍速：现实的 1 毫秒是模拟的 60 毫秒；两次各等一秒 = 现实 33 毫秒以上
     assert!(m.count(Stage::CancelDrift) >= 1 && m.summary(Stage::CancelDone).max > 30.0, "{:?}", m.summary(Stage::CancelDone));
 }

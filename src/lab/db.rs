@@ -39,17 +39,23 @@ enum Message {
     Flush(oneshot::Sender<()>),
 }
 
-/// 预挂的账本绝不能拿来当模拟账本：里面有它的表就不碰。
-fn not_the_real_book(path: &Path) -> Result<(), String> {
+/// 账本的格式：表改了就加一。
+const FORMAT: i64 = 2;
+
+/// 打开之前先看一眼：预挂的账本绝不能拿来当模拟账本，别的版本留下的也不能硬写。
+fn usable(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
     let c = crate::storage::backup::open(path)?;
-    let real = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='pairs'", [], |r| r.get::<_, i64>(0));
-    match real {
-        Ok(0) => Ok(()),
-        Ok(_) => Err(format!("{} 是预挂的账本，不能当模拟账本用：LAB_DB 换一个文件", path.display())),
-        Err(e) => Err(format!("模拟账本 {} 打不开：{e}", path.display())),
+    let has = |table: &str| c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name=?1", [table], |r| r.get::<_, i64>(0)).map(|n| n > 0);
+    let look = || -> rusqlite::Result<(bool, bool, i64)> {
+        Ok((has("pairs")?, has("runs")?, c.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+    };
+    match look().map_err(|e| format!("模拟账本 {} 打不开：{e}", path.display()))? {
+        (true, ..) => Err(format!("{} 是预挂的账本，不能当模拟账本用：LAB_DB 换一个文件", path.display())),
+        (_, true, v) if v != FORMAT => Err(format!("模拟账本 {} 是别的版本记的，接不上：把它改名留着，程序会新建一份", path.display())),
+        _ => Ok(()),
     }
 }
 
@@ -95,7 +101,8 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
     // 断电最多丢最后几条模拟记录，换来不占磁盘的提交
     c.pragma_update(None, "synchronous", "NORMAL")?;
     c.busy_timeout(Duration::from_secs(5))?;
-    c.execute_batch(SCHEMA)?;
+    // 表和格式号一起落盘：中途断电不会留下没有格式号的账本
+    c.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version={FORMAT}; COMMIT;"))?;
     c.set_prepared_statement_cache_capacity(32);
     Ok(c)
 }
@@ -185,7 +192,7 @@ impl LabDb {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("建不了目录 {}：{e}", dir.display()))?;
         }
-        not_the_real_book(path)?;
+        usable(path)?;
         let lock = InstanceLock::acquire(&lock_path(path)).map_err(|_| format!("另一个程序正在用这份模拟账本（{}）", path.display()))?;
         let c = open(path).map_err(say)?;
         let kept = Self::load(&c, rules, node, now, today, warm_s).map_err(say)?;
@@ -652,6 +659,10 @@ mod tests {
         let before = std::fs::read(&real).unwrap();
         let why = open(&real).err().unwrap();
         assert!(why.contains("是预挂的账本") && std::fs::read(&real).unwrap() == before, "{why}");
+        // 别的版本记的：不硬写，说清楚怎么办
+        let old = dir.path().join("old.sqlite3");
+        Connection::open(&old).unwrap().execute_batch("CREATE TABLE runs (id INTEGER PRIMARY KEY, node TEXT)").unwrap();
+        assert!(open(&old).err().unwrap().contains("是别的版本记的"));
         // 同一份模拟账本：第二个打不开，第一个关掉以后才行
         let path = dir.path().join("lab.sqlite3");
         let first = open(&path).unwrap();

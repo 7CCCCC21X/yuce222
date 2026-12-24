@@ -79,7 +79,7 @@ cargo run --release -- --env .env run
 | `src/storage` | SQLite 账本、备份、单实例锁 |
 | `src/lab` | 三组模拟：行情、选边、排队成交、单独的账本；没有下单代码 |
 | `src/web`、`src/telegram` | 控制台、Telegram |
-| `deploy` | 安装、升级、回滚、状态脚本，systemd 服务 |
+| `deploy` | 安装、升级、回滚、状态脚本，systemd 服务；`deploy/railway` 是只跑模拟的容器 |
 | `tests`、`tools/parity`、`examples` | 测试、对拍数据生成器、压力测量和演示 |
 | `tools/lab` | 用 Python 从原始数据重算三组模拟 |
 

@@ -224,15 +224,19 @@ pub fn score(list: &[Sum]) -> Score {
     s
 }
 
-/// 只留 `like` 里有成交的那些场次。回撤要在同样的场次上比：场次少的一组，回撤占买入的比例天生就大。
-pub fn same_rounds(list: &[Sum], like: &[Sum]) -> Vec<Sum> {
-    let on: std::collections::HashSet<i64> = like.iter().filter(|d| !d.holding.is_empty()).map(|d| d.start).collect();
-    list.iter().filter(|d| on.contains(&d.start)).cloned().collect()
+/// 两组都有成交的那些场次，各自的成绩。回撤只能在这些场次上比：场次少的一组，回撤占买入的比例天生就大，
+/// 哪一边少都会冤枉它。
+pub fn shared(a: &[Sum], b: &[Sum]) -> (Score, Score) {
+    let filled =
+        |list: &[Sum]| -> std::collections::HashSet<i64> { list.iter().filter(|d| !d.holding.is_empty()).map(|d| d.start).collect() };
+    let (x, y) = (filled(a), filled(b));
+    let only = |list: &[Sum]| score(&list.iter().filter(|d| x.contains(&d.start) && y.contains(&d.start)).cloned().collect::<Vec<_>>());
+    (only(a), only(b))
 }
 
-/// 按方案第 10 页的标准，一句话说这一组现在能不能往下走。`base`：同时点对照在同样场次、同一情景下的成绩；
-/// 不用比的组写 None。
-pub fn verdict(s: &Score, base: Option<&Score>, full_days: usize) -> (&'static str, String) {
+/// 按方案第 10 页的标准，一句话说这一组现在能不能往下走。`both`：和同时点对照都有成交的场次里，
+/// 自己的和对照的成绩；不用比的组写 None。
+pub fn verdict(s: &Score, both: Option<&(Score, Score)>, full_days: usize) -> (&'static str, String) {
     let n = |t: &str| Usd::parse(t).unwrap_or_default();
     if s.filled == 0 {
         return ("wait", "还没有成交".into());
@@ -243,16 +247,19 @@ pub fn verdict(s: &Score, base: Option<&Score>, full_days: usize) -> (&'static s
     } else if s.days.len() > 1 && n(&s.without_best) <= Usd::ZERO {
         why.push("去掉最好的一天就不赚钱了".to_string());
     }
-    let base = base.filter(|b| b.filled > 0);
-    if let Some(b) = base.filter(|b| s.drawdown_rate > b.drawdown_rate) {
-        why.push(format!("同样的场次里，回撤占买入的比例比同时点对照大（{:.1}% 对 {:.1}%）", s.drawdown_rate, b.drawdown_rate));
+    let both = both.filter(|b| b.1.filled > 0);
+    if let Some((mine, base)) = both.filter(|b| b.0.drawdown_rate > b.1.drawdown_rate) {
+        why.push(format!(
+            "两边都有成交的场次里，回撤占买入的比例比同时点对照大（{:.1}% 对 {:.1}%）",
+            mine.drawdown_rate, base.drawdown_rate
+        ));
     }
     if full_days < DAYS {
         let more = if why.is_empty() { String::new() } else { format!("；目前{}", why.join("，")) };
         return ("wait", format!("记满 {full_days} / {DAYS} 天，继续记{more}"));
     }
     if why.is_empty() {
-        let calm = if base.is_some() { "，同样的场次里回撤也不比同时点对照大" } else { "" };
+        let calm = if both.is_some() { "，回撤也不比同时点对照大" } else { "" };
         ("ok", format!("记满 14 天，去掉最好的一天仍然赚钱{calm}。14 天只是初查，可以接着看更长时间"))
     } else {
         ("stop", format!("{}：继续模拟", why.join("，")))
@@ -391,16 +398,19 @@ mod tests {
         let good: Vec<Sum> = (0..15).map(|i| done(T + i * DAY, Outcome::Up, &[(Up, 48, 40, 100)])).collect();
         let g = score(&good);
         assert_eq!(verdict(&g, None, 15).0, "ok");
-        assert!(matches!(verdict(&s, Some(&g), 20), ("stop", t) if t.contains("回撤占买入的比例比同时点对照大")));
+        assert!(matches!(verdict(&s, Some(&(s.clone(), g.clone())), 20), ("stop", t) if t.contains("回撤占买入的比例比同时点对照大")));
         assert_eq!(verdict(&score(&[]), None, 20).0, "wait");
         // 没有拿去比的，不说“回撤没有放大”
-        assert!(!verdict(&g, None, 15).1.contains("回撤") && verdict(&g, Some(&g), 15).1.contains("回撤也不比同时点对照大"));
+        assert!(
+            !verdict(&g, None, 15).1.contains("回撤")
+                && verdict(&g, Some(&(g.clone(), g.clone())), 15).1.contains("回撤也不比同时点对照大")
+        );
     }
 
     #[test]
     fn drawdowns_are_compared_on_the_same_rounds() {
         use Side::*;
-        // 两组每场的盈亏一模一样，只是一组只在五分之一的场次里有成交：不能因为场次少就说它回撤放大
+        // 两组每场的盈亏一模一样，只是一组有些场次没成交：哪一边少，都不能因此说谁的回撤放大
         let mut d = 7u64;
         let mut flip = || {
             d = d.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -411,16 +421,16 @@ mod tests {
             }
         };
         let all: Vec<Sum> = (0..2_000).map(|i| done(T + i * 300_000, flip(), &[(Up, 48, 40, 100)])).collect();
-        let few: Vec<Sum> = all.iter().step_by(5).cloned().collect();
+        let mut few: Vec<Sum> = all.iter().step_by(5).cloned().collect();
+        few.push(done(T + 300_000, Outcome::Up, &[(Up, 48, 0, 0)])); // 挂了没成交的不算
         let (whole, part) = (score(&all), score(&few));
         assert!(part.drawdown_rate > 1.5 * whole.drawdown_rate, "直接比就会冤枉它：{} 对 {}", part.drawdown_rate, whole.drawdown_rate);
-        let same = score(&same_rounds(&all, &few));
-        assert_eq!((same.filled, same.drawdown_rate), (part.filled, part.drawdown_rate));
-        assert!(!verdict(&part, Some(&same), 20).1.contains("比同时点对照大（"));
-        // 没成交的场次不算进来
-        let mut idle = few.clone();
-        idle.push(done(T + 300_000, Outcome::Up, &[(Up, 48, 0, 0)]));
-        assert_eq!(same_rounds(&all, &idle).len(), few.len());
+        for (a, b) in [(&few, &all), (&all, &few)] {
+            let both = shared(a, b);
+            assert_eq!((both.0.filled, both.0.drawdown_rate), (400, both.1.drawdown_rate));
+            assert!(!verdict(&score(a), Some(&both), 20).1.contains("比同时点对照大（"));
+        }
+        assert_eq!(shared(&few, &[]).1.filled, 0);
     }
 
     #[test]
