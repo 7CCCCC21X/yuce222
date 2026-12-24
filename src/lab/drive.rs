@@ -273,8 +273,8 @@ impl Session {
         Ok(())
     }
 
-    async fn read_or_note(&self, start: i64) -> bool {
-        match self.read(start, Class::Normal).await {
+    async fn read_or_note(&self, start: i64, class: Class) -> bool {
+        match self.read(start, class).await {
             Ok(()) => true,
             Err(e) => {
                 self.links.down(Feed::Trade, self.now(), &String::from(e));
@@ -290,7 +290,9 @@ impl Session {
         let bell = self.bell(start);
         while self.now() < start && self.alive(start) {
             let began = self.now();
-            if self.read_or_note(start).await {
+            // 平时的轮询排在最后，给预挂留余量；检查时点前的那一次要赶上
+            let soon = CHECKS.iter().any(|p| (0..=AHEAD_OF_CHECK_MS).contains(&(start - p * 1000 - began)));
+            if self.read_or_note(start, if soon { Class::Normal } else { Class::Low }).await {
                 self.pair(start).await;
             }
             let now = self.now();
@@ -358,7 +360,7 @@ impl Session {
             if !any {
                 return;
             }
-            if self.read_or_note(start).await {
+            if self.read_or_note(start, Class::Normal).await {
                 let now = self.now();
                 if let Some(r) = self.st.lock().rounds.get_mut(&start) {
                     r.confirm(groups, now);

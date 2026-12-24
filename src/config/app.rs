@@ -353,6 +353,7 @@ impl Config {
         };
         // 模拟的参数填错了只是不跑模拟，不能连累实盘进安全模式
         let (lab, lab_error) = match LabSettings::from_env(env, &data, chain_id == 97) {
+            Ok(l) if l.db == db => (l, "LAB_DB 不能和实盘账本是同一个文件".into()),
             Ok(l) => (l, String::new()),
             Err(e) => (LabSettings::from_env(&Env::new(), &data, chain_id == 97).expect("默认的模拟参数"), e),
         };
@@ -565,6 +566,14 @@ mod tests {
         e.insert("LIVE_TRADING_ALLOWED".into(), "on".into());
         e.insert("DRY_RUN".into(), "true".into());
         assert!(Config::from_env(&e).unwrap().live_problem(maker).contains("模拟"));
+    }
+
+    #[test]
+    fn a_wrong_simulation_setting_never_stops_real_trading() {
+        for (k, v) in [("LAB_SHARES", "x"), ("LAB_MARKET", "DOGE"), ("LAB_DB", "./data/preopen.dry.sqlite3")] {
+            let c = Config::load(&env(&[(k, v), ("LAB", "on")]));
+            assert!(c.safe.is_empty() && c.lab_error.contains(k), "{k}：{} / {}", c.safe, c.lab_error);
+        }
     }
 
     #[test]

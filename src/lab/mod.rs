@@ -303,6 +303,12 @@ pub async fn run(eng: Arc<Engine>) {
             eng.ring_or(&eng.bells.lab, 60_000).await;
             continue;
         }
+        let c = &live.config;
+        if c.identity.chain_id == 56 && set.api_key.is_empty() && c.secrets.api_keys.is_empty() {
+            *lab.why.lock() = "没有接口 Key：正式网每个请求都要带 Key（PREDICT_API_KEY 或 LAB_API_KEY）".into();
+            eng.ring_or(&eng.bells.lab, 60_000).await;
+            continue;
+        }
         let why = match Session::open(&eng, set) {
             Ok(s) => {
                 lab.why.lock().clear();

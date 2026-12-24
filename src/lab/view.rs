@@ -176,7 +176,7 @@ fn history(path: &Path, run: i64, now: i64) -> Result<Value, String> {
             let mut one = json!({"key": g.key(), "name": group_name(g), "skips": skips(&c, run, g)?});
             for (i, s) in Scene::ALL.into_iter().enumerate() {
                 let sc = score(&sums(&c, run, g, s)?);
-                let (level, words) = verdict(&sc, if g == Group::Twin { None } else { twin[i].as_ref() }, full);
+                let (level, words) = verdict(&sc, if matches!(g, Group::B | Group::C) { twin[i].as_ref() } else { None }, full);
                 one[s.key()] = json!({"score": sc, "level": level, "verdict": words});
                 if g == Group::Twin {
                     twin[i] = Some(sc);

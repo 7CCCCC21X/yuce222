@@ -243,9 +243,10 @@ fn hear(s: &Session, text: &Bytes, on: &mut BTreeMap<String, bool>) -> Result<Op
     }
     if v.get("type").and_then(Value::as_str) == Some("R") {
         if v.get("success").and_then(Value::as_bool) == Some(false) {
+            // 订不上就没有数据：当作断线，换成轮询，过会儿重连再试
             let code = v.pointer("/error/code").and_then(Value::as_str).unwrap_or("?");
             let what = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("");
-            tracing::warn!("三组模拟：盘口订阅被拒（{}：{}）", brief(code, 40), brief(&clean(what), 120));
+            return Err(format!("盘口订阅被拒（{}：{}）", brief(code, 40), brief(&clean(what), 120)));
         }
         return Ok(None);
     }

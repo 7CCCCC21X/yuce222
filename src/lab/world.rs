@@ -365,18 +365,25 @@ impl Round {
         self.stakes.iter().any(|s| !s.orders.is_empty())
     }
 
-    /// 用现在手上的成交和盘口，重算每张模拟单成交了多少。
+    /// 用现在手上的成交和盘口，重算每张模拟单成交了多少。同一边、同一价的几张（B 组分几次补的反向）一起排队。
     pub fn replay(&mut self) {
         let empty: Path = vec![];
         for s in &mut self.stakes {
-            for o in &mut s.orders {
-                let price = Cents(o.price);
-                let rest = Rest { side: o.side, price, shares: o.shares, live: o.live, off: o.off(s.scene, self.start), ahead: o.ahead };
-                let path = (s.scene == Scene::Loose).then(|| self.tape.levels.get(&(o.side, price)).unwrap_or(&empty).as_slice());
-                let (fills, left) = replay(&rest, &self.tape.trades, path);
-                if (&fills, left) != (&o.fills, o.left) {
-                    (o.fills, o.left) = (fills, left);
-                    self.dirty = true;
+            let mut places: Vec<(Side, u8)> = s.orders.iter().map(|o| (o.side, o.price)).collect();
+            places.sort_unstable();
+            places.dedup();
+            for (side, cents) in places {
+                let (price, scene, start) = (Cents(cents), s.scene, self.start);
+                // 挂单按先后记，顺序就是排队的顺序
+                let mut mine: Vec<&mut Order> = s.orders.iter_mut().filter(|o| (o.side, o.price) == (side, cents)).collect();
+                let rest = |o: &&mut Order| Rest { side, price, shares: o.shares, live: o.live, off: o.off(scene, start), ahead: o.ahead };
+                let list: Vec<Rest> = mine.iter().map(rest).collect();
+                let path = (scene == Scene::Loose).then(|| self.tape.levels.get(&(side, price)).unwrap_or(&empty).as_slice());
+                for (o, (fills, left)) in mine.iter_mut().zip(replay(&list, &self.tape.trades, path)) {
+                    if (&fills, left) != (&o.fills, o.left) {
+                        (o.fills, o.left) = (fills, left);
+                        self.dirty = true;
+                    }
                 }
             }
         }
@@ -468,6 +475,9 @@ impl State {
 
     /// 现在能用的偏离；断流或没热好时说明原因。
     pub fn reading(&self, now: i64) -> Result<Reading, String> {
+        if self.avg.count() == 0 {
+            return Err("还没有币安行情".into());
+        }
         let Some(r) = self.avg.read() else {
             return Err(format!("均线还没热好（{} / {} 秒）", self.avg.count(), signal::WARM_S));
         };

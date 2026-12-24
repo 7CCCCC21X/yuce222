@@ -366,9 +366,28 @@ fn sweeps(o: &Rest, trades: &[Trade]) -> Vec<Sweep> {
     out.into_iter().map(|x| x.1).collect()
 }
 
-/// 回放：这张单会在哪些时刻成交多少，最后前面还排着多少。`path` 有值 = 宽松情景。
-pub fn replay(o: &Rest, trades: &[Trade], path: Option<&[(i64, u128)]>) -> (Vec<Fill>, u128) {
-    let list = sweeps(o, trades);
+/// 回放时一张单的进展。
+struct Line<'a> {
+    rest: &'a Rest,
+    /// 前面还排着多少别人的量。
+    ahead: u128,
+    left: u128,
+    fills: Vec<Fill>,
+    /// 上一次看到的盘口：（时刻, 量）。
+    before: (i64, u128),
+}
+
+impl Line<'_> {
+    fn on(&self, at: i64) -> bool {
+        self.rest.live < at && at <= self.rest.off
+    }
+}
+
+/// 回放同一边、同一价的几张单（按挂上的先后）：各在哪些时刻成交多少，最后前面还排着多少。
+/// 一笔吃单的量只有一份：先到先得，前一张没吃满，后一张就轮不到。`path` 有值 = 宽松情景。
+pub fn replay(orders: &[Rest], trades: &[Trade], path: Option<&[(i64, u128)]>) -> Vec<(Vec<Fill>, u128)> {
+    let Some(first) = orders.first() else { return vec![] };
+    let list = sweeps(first, trades);
     // 截至某个时刻，这一档一共被吃掉多少
     let mut sum = 0;
     let eaten: Vec<(i64, u128)> = list
@@ -382,33 +401,41 @@ pub fn replay(o: &Rest, trades: &[Trade], path: Option<&[(i64, u128)]>) -> (Vec<
         0 => 0,
         i => eaten[i - 1].1,
     };
-    let (mut fills, mut ahead, mut left) = (vec![], o.ahead, o.shares);
-    let take = |s: &Sweep, ahead: &mut u128, left: &mut u128, fills: &mut Vec<Fill>| {
-        // 扫到了更深的档：这一档一定已经全部吃完，更深那部分本来会先轮到我们
-        let got = if s.deeper > 0 { s.level.saturating_sub(*ahead) + s.deeper } else { s.level.saturating_sub(*ahead) }.min(*left);
-        *ahead = if s.deeper > 0 { 0 } else { ahead.saturating_sub(s.level) };
-        if got > 0 {
-            *left -= got;
-            fills.push(Fill { at: s.at, seen: s.seen, shares: got });
+    let mut lines: Vec<Line> =
+        orders.iter().map(|o| Line { rest: o, ahead: o.ahead, left: o.shares, fills: vec![], before: (o.live, o.ahead) }).collect();
+    let take = |s: &Sweep, lines: &mut [Line]| {
+        // 这一笔里已经被自己前面的单吃掉的
+        let mut mine = 0;
+        let mut full = true;
+        for l in lines.iter_mut().filter(|l| l.on(s.at)) {
+            // 扫到了更深的档：这一档一定已经全部吃完，更深那部分本来会先轮到我们
+            let open = s.level.saturating_sub(l.ahead) + s.deeper;
+            let got = if full { open.saturating_sub(mine).min(l.left) } else { 0 };
+            l.ahead = if s.deeper > 0 { 0 } else { l.ahead.saturating_sub(s.level) };
+            if got > 0 {
+                l.left -= got;
+                mine += got;
+                l.fills.push(Fill { at: s.at, seen: s.seen, shares: got });
+            }
+            full &= l.left == 0;
         }
     };
-    let mut next = list.iter().filter(|s| o.live < s.at && s.at <= o.off).peekable();
-    if let Some(path) = path {
-        let mut before = (o.live, o.ahead);
-        for (at, size) in path.iter().filter(|p| o.live < p.0 && p.0 <= o.off) {
-            while let Some(s) = next.next_if(|s| s.at <= *at) {
-                take(s, &mut ahead, &mut left, &mut fills);
-            }
+    let mut next = list.iter().peekable();
+    for (at, size) in path.unwrap_or(&[]) {
+        while let Some(s) = next.next_if(|s| s.at <= *at) {
+            take(s, &mut lines);
+        }
+        for l in lines.iter_mut().filter(|l| l.on(*at)) {
             // 少掉的量里，附近的成交解释不了的，都当作前面的人撤了单
-            let traded = upto(at + SLACK_MS) - upto(before.0 - SLACK_MS);
-            ahead = ahead.saturating_sub(before.1.saturating_sub(*size).saturating_sub(traded));
+            let traded = upto(at + SLACK_MS) - upto(l.before.0 - SLACK_MS);
+            l.ahead = l.ahead.saturating_sub(l.before.1.saturating_sub(*size).saturating_sub(traded));
             // 排在前面的不可能比盘口上显示的还多
-            ahead = ahead.min(size + upto(at + SLACK_MS) - upto(*at));
-            before = (*at, *size);
+            l.ahead = l.ahead.min(size + upto(at + SLACK_MS) - upto(*at));
+            l.before = (*at, *size);
         }
     }
-    next.for_each(|s| take(s, &mut ahead, &mut left, &mut fills));
-    (fills, ahead)
+    next.for_each(|s| take(s, &mut lines));
+    lines.into_iter().map(|l| (l.fills, l.ahead)).collect()
 }
 
 #[cfg(test)]
@@ -429,7 +456,7 @@ mod tests {
     }
     fn run(o: &Rest, trades: &[Trade], path: Option<&[(i64, u64)]>) -> (Vec<(i64, u64)>, u64) {
         let path: Option<Path> = path.map(|p| p.iter().map(|(t, n)| (*t, *n as u128 * ONE)).collect());
-        let (fills, ahead) = replay(o, trades, path.as_deref());
+        let (fills, ahead) = replay(&[*o], trades, path.as_deref()).remove(0);
         (fills.iter().map(|f| (f.at, (f.shares / ONE) as u64)).collect(), (ahead / ONE) as u64)
     }
 
@@ -465,6 +492,29 @@ mod tests {
         assert_eq!(run(&o, &split, None).0, [(2_000, 15)]);
         // 盘口上我们这一档没人、直接吃了更深的
         assert_eq!(run(&rest(48, 40, 0), &[sweep(2_000, &[(46, 7)]), sweep(3_000, &[(46, 70)])], None).0, [(2_000, 7), (3_000, 33)]);
+    }
+
+    #[test]
+    fn orders_at_one_price_share_each_sweep() {
+        // 先后两张都在 48¢：一笔吃单的量先给第一张，剩下的才轮到第二张
+        let (a, b) = (rest(48, 18, 10), Rest { live: 1_500, ..rest(48, 13, 10) });
+        let go = |list: &[Trade], path: Option<&[(i64, u128)]>| -> Vec<Vec<u64>> {
+            replay(&[a, b], list, path).iter().map(|x| x.0.iter().map(|f| (f.shares / ONE) as u64).collect()).collect()
+        };
+        // 吃了 30 份：前面别人的 10，第一张 18，第二张只剩 2
+        assert_eq!(go(&[sweep(2_000, &[(48, 30)])], None), [vec![18], vec![2]]);
+        // 扫穿到 47¢ 再吃 15 份：不能两张各算一遍
+        assert_eq!(go(&[sweep(2_000, &[(48, 10), (47, 15)])], None), [vec![15], vec![]]);
+        assert_eq!(go(&[sweep(2_000, &[(48, 10), (47, 15)]), sweep(3_000, &[(48, 9)])], None), [vec![15, 3], vec![6]]);
+        // 第二张挂上之前的成交只归第一张
+        assert_eq!(go(&[sweep(1_200, &[(48, 14)]), sweep(2_000, &[(48, 14)])], None), [vec![4, 14], vec![]]);
+        // 前一张没满，后一张就算前面的量少也轮不到
+        let late = Rest { ahead: 0, live: 1_500, ..b };
+        let got = replay(&[rest(48, 18, 100), late], &[sweep(2_000, &[(48, 50)])], None);
+        assert!(got[0].0.is_empty() && got[1].0.is_empty());
+        // 宽松情景也一样：别人的 5 份先被吃掉，更深的 12 份两张合起来只分一次
+        let all: u64 = go(&[sweep(2_000, &[(48, 5), (46, 12)])], Some(&[(1_900, 5 * ONE)])).concat().iter().sum();
+        assert_eq!(all, 12);
     }
 
     #[test]

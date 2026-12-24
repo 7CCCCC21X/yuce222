@@ -61,12 +61,9 @@ def last_bid(trades, side, now, seconds, own):
 
 
 # --- 成交回放 -----------------------------------------------------------------------------------------------------------
-def replay(o, scene, start, trades, path):
-    """一张模拟单会成交多少。返回 [(撮合时刻, 份数 wei)]。"""
-    price, side = o["price"] * CENT, o["side"]
-    end = start - 10_000
-    cut = o["gone"] if scene == "strict" else o["pulled"]
-    off = min(cut, end) if cut else end
+def replay(orders, scene, start, trades, path):
+    """同一边、同一价的几张模拟单（按挂上的先后）各会成交多少。返回每张的 [(撮合时刻, 份数 wei)]。"""
+    price, side, end = orders[0]["price"] * CENT, orders[0]["side"], start - 10_000
     # 同一笔吃单的几条记录算一次扫单
     sweeps, index = [], {}
     for t in trades:
@@ -80,23 +77,32 @@ def replay(o, scene, start, trades, path):
                 index[t["sweep"]] = len(sweeps)
                 sweeps.append([t["at"], level, deeper])
     eaten = lambda a, b: sum(x[1] for x in sweeps if a < x[0] <= b)  # (a, b] 之间这一档被吃掉多少
-    events = [(at, 0, level, deeper) for at, level, deeper in sweeps if o["live"] < at <= off]
+    queue = []
+    for o in orders:
+        cut = o["gone"] if scene == "strict" else o["pulled"]
+        queue.append({"live": o["live"], "off": min(cut, end) if cut else end, "ahead": int(o["ahead"]), "left": int(o["shares"]),
+                      "before": (o["live"], int(o["ahead"])), "fills": []})
+    events = [(at, 0, level, deeper) for at, level, deeper in sweeps]
     if scene == "loose":
-        events += [(at, 1, int(n), 0) for at, n in path if o["live"] < at <= off]
-    ahead, left, fills = int(o["ahead"]), int(o["shares"]), []
-    before = (o["live"], ahead)
+        events += [(at, 1, int(n), 0) for at, n in path]
     for at, kind, x, deeper in sorted(events, key=lambda e: (e[0], e[1])):
+        here = [q for q in queue if q["live"] < at <= q["off"]]
         if kind == 0:
-            got = min(left, max(0, x - ahead) + deeper)
-            ahead = 0 if deeper else max(0, ahead - x)
-            if got:
-                left -= got
-                fills.append((at, got))
+            used = 0                    # 这一笔已经给了前面几张多少
+            for i, q in enumerate(here):
+                whole = max(0, x - q["ahead"]) + deeper
+                got = 0 if any(p["left"] for p in here[:i]) else min(q["left"], max(0, whole - used))
+                q["ahead"] = 0 if deeper else max(0, q["ahead"] - x)
+                if got:
+                    q["left"] -= got
+                    used += got
+                    q["fills"].append((at, got))
         else:
-            gone = max(0, before[1] - x - eaten(before[0] - SLACK, at + SLACK))
-            ahead = min(max(0, ahead - gone), x + eaten(at, at + SLACK))
-            before = (at, x)
-    return fills
+            for q in here:
+                gone = max(0, q["before"][1] - x - eaten(q["before"][0] - SLACK, at + SLACK))
+                q["ahead"] = min(max(0, q["ahead"] - gone), x + eaten(at, at + SLACK))
+                q["before"] = (at, x)
+    return [q["fills"] for q in queue]
 
 
 def pnl(orders, result):
@@ -158,9 +164,16 @@ def main():
                 picks["C"][m["point"]] = (OTHER[side], rules["c"]) if low <= abs(sig["d"]) <= high else None
         for (g, scene), (orders, note, said) in stakes.items():
             sides = collections.Counter()
+            groups = collections.defaultdict(list)
+            for o in orders:
+                groups[o["side"], o["price"]].append(o)
+            again = {}
+            for where, list_ in groups.items():
+                for o, fills in zip(list_, replay(list_, scene, start, trades, paths.get(where, []))):
+                    again[id(o)] = fills
             for o in orders:
                 seen["挂单"] += 1
-                fills = replay(o, scene, start, trades, paths.get((o["side"], o["price"]), []))
+                fills = again[id(o)]
                 if fills != [(f["at"], int(f["shares"])) for f in o["fills"]]:
                     wrong(start, f"{g}/{scene} {o['side']} {o['price']}¢ 的成交：记的 {o['fills']}，重算 {fills}")
                 seen["成交"] += len(fills)
