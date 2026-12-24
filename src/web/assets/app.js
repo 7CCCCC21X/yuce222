@@ -305,6 +305,7 @@ const PAGES = {
           o.on && !o.running && !o.error && h("div", { className: "note warn" }, "没有跑起来：" + (o.why || "正在启动")),
           o.live?.trouble && h("div", { className: "note warn" }, "现在不新增模拟单：" + o.live.trouble), o.past_error && h("div", { className: "note bad" }, o.past_error),
           o.testnet && o.on && h("div", { className: "note" }, "接的是测试网：没有 BTC 5 分钟场，也没有盘口推送。"),
+          o.crowded && o.on && h("div", { className: "note" }, `实盘也在挂 ${o.market}：自己的真实单会排在模拟单前面，模拟的成交会偏少，A 组尤其明显。`),
           h("div", { className: "row spread" }, seg([["score", "成绩"], ["rounds", "逐场"], ["now", "现在"], ["feeds", "行情和延迟"], ["rules", "规则和设置"]], tab, v => go({ run: q.run, tab: v === "score" ? "" : v })), h("div", { className: "row" }, pick, o.on && turn("off", "停止模拟"))),
           ...(tab === "rounds" ? labRounds(o, q, names) : tab === "now" ? labNow(o, names) : tab === "feeds" ? labFeeds(o) : tab === "rules" ? labRules(o) : labScore(o, q, names, past)))];
     },
@@ -439,10 +440,10 @@ function labScore(o, q, names, past) {
       h("p", { className: "small dim" }, scene === "strict" ? "保守：挂上那一刻同价的量全排在自己前面，只有真扫过这一档的成交才往前挪；撤单确认之前都可能成交。" : "宽松：盘口上这一档减少的量里，成交解释不了的都当作前面的人撤了单、位置让给自己；撤单一发出就算撤掉。"),
       table(["", ...LAB.map(k => ">" + names[k])], [
         row("结算毛利", x => money(x.pnl), "胜方派彩减两侧总成本"), row("去掉最好的一天", x => money(x.without_best)), row("最差单场", x => x.worst ? money(x.worst[0]) : "—"),
-        row("最大回撤", x => [usd(x.drawdown), h("div", { className: "small dim" }, "买入的 " + pct(x.drawdown_rate))]), row("累计买入", x => usd(x.cost)),
+        row("最大回撤", (x, y) => [usd(x.drawdown), h("div", { className: "small dim" }, "买入的 " + pct(x.drawdown_rate)), y[scene].base?.filled > 0 && h("div", { className: "small dim" }, "对照同样场次 " + pct(y[scene].base.drawdown_rate))]), row("累计买入", x => usd(x.cost)),
         row("成交场 / 挂过的场", x => `${count(x.filled)} / ${count(x.placed)}`), row("成交份数占挂出", x => pct(x.fill_rate)), row("赢 / 输", x => `${count(x.wins)} / ${count(x.losses)}`),
         row("两侧都成交 / 只成交一侧", x => `${count(x.both)} / ${count(x.single)}`), row("可配对份额", x => pct(x.paired_share)), row("配对毛利", x => money(x.paired_pnl)), row("方向仓毛利", x => money(x.rest_pnl)),
-        row("未配对峰值", x => [usd(x.unpaired_usd), h("div", { className: "small dim" }, x.unpaired_shares + " 份")], "同一时刻没配上对的仓位"), row("撤单后成交", x => x.late_fills ? `${x.late_shares} 份 / ${x.late_fills} 笔` : "没有"), row("返佣预估", x => usd(x.rebate), "单列，不在毛利里"),
+        row("未配对峰值", x => [usd(x.unpaired_usd), h("div", { className: "small dim" }, x.unpaired_shares + " 份")], "同一时刻没配上对的仓位"), row("撤单后成交", x => x.late_fills ? `${x.late_shares} 份 / ${x.late_fills} 笔` : "没有"), row("其中撞价成交", x => n(x.quoted_shares) > 0 ? `${x.quoted_shares} 份` : "没有", "对面后来的报价正好和我们凑成 100¢，公开成交里看不到"), row("返佣预估", x => usd(x.rebate), "单列，不在毛利里"),
         row("结论", (x, y) => [h("span", { className: "tag " + word[y[scene].level][1] }, word[y[scene].level][0]), h("div", { className: "small dim lab-say" }, y[scene].verdict)])])),
     card("累计毛利", lines(days, series, "四组的累计毛利")),
     days.length > 0 && card("每天毛利", table(["日期", ...LAB.map(k => ">" + names[k])], [...days].reverse().slice(0, 60).map(d => h("tr", {}, td(d), LAB.map(k => { const x = sc(k).days.find(y => y.day === d); return tdr(x ? [money(x.pnl), h("div", { className: "small dim" }, `${x.filled} / ${x.rounds} 场成交`)] : "—"); }))))),
@@ -453,7 +454,7 @@ function labScore(o, q, names, past) {
 }
 
 function labOrders(list) {
-  return list.length ? list.map(x => h("div", { className: "nowrap" }, `${x.lead ? "" : "配对 "}${x.side} ${x.price}¢ × ${x.shares}`, n(x.filled) > 0 && [" ", h("span", { className: "tag live" }, `成交 ${x.filled}`)], h("span", { className: "small dim" }, ` 前面 ${x.ahead}${n(x.left) !== n(x.ahead) ? " → " + x.left : ""}${n(x.late) > 0 ? "，撤单后成交 " + x.late : ""}`))) : h("span", { className: "dim" }, "没挂");
+  return list.length ? list.map(x => h("div", { className: "nowrap" }, `${x.lead ? "" : "配对 "}${x.side} ${x.price}¢ × ${x.shares}`, n(x.filled) > 0 && [" ", h("span", { className: "tag live" }, `成交 ${x.filled}`)], h("span", { className: "small dim" }, ` 前面 ${x.ahead}${n(x.left) !== n(x.ahead) ? " → " + x.left : ""}${x.fills.some(f => f[3]) ? "，有撞价成交" : ""}${n(x.late) > 0 ? "，撤单后成交 " + x.late : ""}`))) : h("span", { className: "dim" }, "没挂");
 }
 
 function labRounds(o, q, names) {
@@ -479,16 +480,36 @@ function labFeeds(o) {
   const past = o.past?.feeds || [], now = Object.fromEntries((o.live?.links || []).map(x => [x.key, x])), f = x => x < 10 ? x.toFixed(2) : x < 1000 ? x.toFixed(0) : count(Math.round(x));
   const state = x => { const l = now[x.key]; return !l || x.key === "answer" ? "" : l.out_ms === null ? h("span", { className: "tag live" }, "正常") : h("span", { className: "tag warn", title: l.why || "" }, x.key === "book" && !o.live.push ? "没有推送，改查询" : `断了 ${span(l.out_ms / 1000)}`); };
   return [card(["到达延迟", h("span", { className: "small muted" }, "毫秒；两边时钟的误差也算在里面")], table(["数据", "现在", ">今天条数", ">P50", ">P95", ">P99", ">最大", ">近 14 天 P50", ">P99", ">近一天断线", "量的是什么"], past.map(x => h("tr", {}, td(h("span", { className: "nowrap" }, x.name)), td(state(x)), tdr(count(x.today.count)), ...["p50", "p95", "p99", "max"].map(k => tdr(x.today.count ? f(x.today[k]) : "—")), tdr(x.all.count ? f(x.all.p50) : "—"), tdr(x.all.count ? f(x.all.p99) : "—"),
-      tdr(x.drops ? [`${x.drops} 次`, h("div", { className: "small dim" }, `共 ${span(x.down_ms / 1000)}`)] : "没有"), td(h("span", { className: "small dim" }, x.hint + (x.early ? `。有 ${count(x.early)} 条的发出时刻比本机还晚：时钟没对准` : ""))))), "还没有数据")),
-    card("东京和新加坡比快慢", h("p", { className: "muted" }, "两台机器各跑一份（用 LAB_NODE 起不同的名字），各自导出一份记录，再放到同一台上比：同一条币安秒线、同一次盘口更新，谁先收到、差多少。"),
-      h("div", { className: "log" }, h("div", {}, h("span", { className: "dim" }, "两台各跑"), "sudo predict-preopen lab-export /var/lib/predict-preopen/导出"), h("div", {}, h("span", { className: "dim" }, "放到一起"), "sudo predict-preopen lab-compare 东京/lab.sqlite3 新加坡/lab.sqlite3")))];
+      tdr(x.drops ? [`${x.drops} 次`, h("div", { className: "small dim" }, `共 ${span(x.down_ms / 1000)}`)] : "没有"), td(h("span", { className: "small dim" }, x.hint + (x.early ? `。有 ${count(x.early)} 条的发出时刻比本机还晚：时钟没对准` : "") + (x.rough > x.today.count * .02 ? `。有 ${pct(x.rough / x.today.count * 100)} 没带撮合时刻，用的是上链时刻，会晚零点几秒` : ""))))), "还没有数据")),
+    card("东京和新加坡比快慢", labTwo())];
+}
+
+/** 两台机器比同一条消息谁先收到：各自下载一个小文件，拿到其中一台的页面上比。结果留在 S.two 里，页面自己刷新也不会丢。 */
+function labTwo() {
+  const num = x => (x > 0 ? "+" : "") + x.toFixed(1), two = S.two || {}, r = two.done;
+  const send = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    S.two = { busy: true }; paint();
+    try {
+      const a = await fetch("/api/lab/compare", { method: "POST", headers: { "x-csrf": S.me?.csrf || "" }, body: f, credentials: "same-origin" }), v = await a.json().catch(() => ({}));
+      S.two = a.ok ? { done: v } : { bad: v.error || `没比成（${a.status}）` };
+    } catch { S.two = { bad: "没传成：连接断了" }; }
+    if (S.page === "lab") paint();
+  };
+  const pick = h("input", { type: "file", accept: ".sqlite3", hidden: true, "aria-label": "另一台的对比文件", onchange: send });
+  return [h("p", { className: "muted" }, "两台机器各跑一份，用 LAB_NODE 起不同的名字。跑一天以后，在另一台的这一页下载对比文件，再到这台传上来：同一条币安秒线、同一次盘口更新，谁先收到、差多少。"),
+    S.me.admin ? h("div", { className: "row" }, h("a", { className: "btn", href: "/api/lab/file?what=compare" }, "下载这台的对比文件"), h("button", { className: "btn", disabled: !!two.busy, onclick: () => pick.click() }, two.busy ? "正在比…" : "传上另一台的来比"), pick, h("a", { className: "btn", href: "/api/lab/file?what=all" }, "下载全部记录")) : h("p", { className: "small dim" }, "下载和比较要用管理员账号。"),
+    two.bad && [h("div", { className: "gap-y" }), h("div", { className: "note bad" }, two.bad)],
+    r && [h("div", { className: "gap-y" }), table(["同一条消息", ">两边都收到", `>${r.first} 减 ${r.second}：P50`, ">P95", ">P99", `>${r.first} 先到`], r.pairs.map(x => h("tr", {}, td(x.name), tdr(count(x.count)), ...(x.count ? [tdr(num(x.p50)), tdr(num(x.p95)), tdr(num(x.p99)), tdr((x.ahead * 100).toFixed(1) + "%")] : [h("td", { colSpan: 4, className: "small dim" }, "没有两边都收到的：看看两台是不是同时在跑")])))),
+      h("p", { className: "small dim" }, `单位毫秒，负数 = ${r.first} 先收到。两台机器的时钟误差也算在里面，先把两边校准。`),
+      table(["机器", "数据", ">条数", ">P50", ">P95", ">P99", ">断线"], r.sides.map(x => h("tr", {}, td(x.node), td(x.name), tdr(count(x.count)), tdr(x.p50.toFixed(1)), tdr(x.p95.toFixed(1)), tdr(x.p99.toFixed(1)), tdr(x.drops ? `${x.drops} 次，共 ${span(x.down_ms / 1000)}` : "没有"))))]];
 }
 
 function labRules(o) {
   const fixed = [["A 双边", "每 5 秒看一次未来 24 小时的场次，距开场至少 180 秒才挂，涨跌两边各一张。开场前 20 秒发撤单，没确认每 2 秒再查，直到开场前 10 秒签名到期。"], ["A 同时点对照", "价格和 A 一样，时点和 B、C 一样：开场前 300 秒挂、60 秒撤。用来分清差别来自价格规则还是挂单时长。"],
     ["B 逆势 + 配对", "快线低于慢线买涨，高于买跌。买价 = 两侧合计 − Q，Q 是反向最近一次成交的买价。主侧成交多少就补多少反向。"], ["C 顺势", "偏离在范围里时，快线高于慢线买涨、低于买跌。固定价只挂一次，不加仓。"],
     ["B、C 的时点", "开场前 300、240、180 秒检查，第一次满足就挂，只挂不吃、不追价。不足 180 秒不再发任何新单，配对腿也不发。120 秒只记录。60 秒撤掉剩下的并核实；状态不明，下一场整场不挂。"],
-    ["均线", "币安 BTCUSDT 现货 1 秒收盘价，半衰期 15 秒和 450 秒。偏离 D = 10,000 × (快线 ÷ 慢线 − 1)。"], ["停止新增", "秒线断 5 秒以上、成交读不到、时钟不对、模拟账本写不进时，不挂新的模拟单；已挂的到点照撤。"]];
+    ["均线", "币安 BTCUSDT 现货 1 秒收盘价，半衰期 15 秒和 450 秒。偏离 D = 10,000 × (快线 ÷ 慢线 − 1)。"], ["撞价成交", "模拟单挂着时，对面后来的报价和我们凑得上 100¢，真实里会直接成交，两种情景都算。"], ["停止新增", "时钟不对、模拟账本写不进、磁盘快满时，四组都不挂新的。成交读不到时 B、C 和对照不挂，A 组连盘口都读不到自然也挂不上。币安断 5 秒以上时 B、C 不挂；A 和对照不看币安，照常挂。已挂的到点照撤。"]];
   return [card("写死的规则", h("div", {}, fixed.map(([a, b]) => h("div", { className: "set" }, h("b", {}, a), h("div", { className: "muted" }, b))))),
     card(["可以改的", h("span", { className: "small muted" }, "改了就结束这一轮、重新开始记。方案要求先固定参数记满 14 天")], settingsOf(o.st, "lab"))];
 }

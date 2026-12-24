@@ -284,6 +284,8 @@ pub struct Round {
     /// 盘口按哪一边标价。
     pub yes_up: bool,
     pub fee_bps: u32,
+    /// 新协议手续费公式里的指数；旧协议不用。
+    pub fee_exp: u32,
     /// 发布时刻、本程序查到的时刻。
     pub published: i64,
     pub found: i64,
@@ -336,6 +338,7 @@ impl Round {
             sets: [1, 2],
             yes_up: true,
             fee_bps: 0,
+            fee_exp: 1,
             published: 0,
             found: 0,
             tape: Tape::default(),
@@ -365,6 +368,22 @@ impl Round {
         self.stakes.iter().any(|s| !s.orders.is_empty())
     }
 
+    /// 收到一份盘口：换上（比手上的旧就不换），记下这几档的变化。返回模拟单是不是因此又有了成交。
+    pub fn show(&mut self, book: Book, prices: &[Cents]) -> bool {
+        self.tape.show(book, prices);
+        let mut held: Vec<(Side, u8)> =
+            self.stakes.iter().flat_map(|s| &s.orders).filter(|o| o.gone == 0).map(|o| (o.side, o.price)).collect();
+        held.sort_unstable();
+        held.dedup();
+        // 每一档都要记，不能遇到一个变多的就停
+        let more = held.iter().filter(|(side, cents)| self.tape.face(*side, Cents(*cents))).count() > 0;
+        if more {
+            self.replay();
+        }
+        self.dirty = true;
+        more
+    }
+
     /// 用现在手上的成交和盘口，重算每张模拟单成交了多少。同一边、同一价的几张（B 组分几次补的反向）一起排队。
     pub fn replay(&mut self) {
         let empty: Path = vec![];
@@ -379,7 +398,8 @@ impl Round {
                 let rest = |o: &&mut Order| Rest { side, price, shares: o.shares, live: o.live, off: o.off(scene, start), ahead: o.ahead };
                 let list: Vec<Rest> = mine.iter().map(rest).collect();
                 let path = (scene == Scene::Loose).then(|| self.tape.levels.get(&(side, price)).unwrap_or(&empty).as_slice());
-                for (o, (fills, left)) in mine.iter_mut().zip(replay(&list, &self.tape.trades, path)) {
+                let facing = self.tape.facing.get(&(side, price)).map_or(&[][..], Vec::as_slice);
+                for (o, (fills, left)) in mine.iter_mut().zip(replay(&list, &self.tape.trades, facing, path)) {
                     if (&fills, left) != (&o.fills, o.left) {
                         (o.fills, o.left) = (fills, left);
                         self.dirty = true;
@@ -529,7 +549,11 @@ impl State {
 
     /// 收到盘口回应：会马上成交的不挂（只做挂单方），其余从此刻起算挂上。
     pub fn place(&mut self, start: i64, w: &Want, sent: i64, now: i64, book: &Book) -> Result<(), String> {
-        let done = if book.crosses(w.side, w.price) {
+        // 推送可能比这份回应还新：哪一份说会成交都不挂
+        let newer = self.rounds.get(&start).and_then(|r| r.tape.book.as_ref()).filter(|b| b.at > book.at);
+        let done = if start - now < ENTRY_S * 1000 - LATE_MS {
+            Err(format!("轮到时已经过了截止（开场前不足 {ENTRY_S} 秒）"))
+        } else if book.crosses(w.side, w.price) || newer.is_some_and(|b| b.crosses(w.side, w.price)) {
             Err(format!("会立刻成交，只挂不吃（{} {}¢）", w.side.word(), w.price))
         } else {
             self.room(start, w, now)
@@ -707,11 +731,12 @@ impl State {
     }
 }
 
-/// 返佣预估（U）：吃单费的四分之一。只单列，不算进毛利。
-pub fn rebate(orders: &[Order], fee_bps: u32) -> f64 {
+/// 返佣预估（U）：涨跌市场返吃单费的 25%。只单列，不算进毛利。两种协议的手续费公式不同。
+pub fn rebate(r: &Round, orders: &[Order]) -> f64 {
     let one = |o: &Order| {
         let p = o.price as f64 / 100.0;
-        0.25 * fee_bps as f64 / 10_000.0 * p.min(1.0 - p) * o.filled().to_f64_lossy()
+        let curve = if r.v2 { (p * (1.0 - p)).powi(r.fee_exp as i32) } else { p.min(1.0 - p) };
+        0.25 * r.fee_bps as f64 / 10_000.0 * curve * o.filled().to_f64_lossy()
     };
     orders.iter().map(one).sum()
 }
@@ -751,6 +776,11 @@ mod tests {
         let bids: Vec<Value> = up.iter().map(|(p, n)| json!([*p as f64 / 100.0, n])).collect();
         let asks: Vec<Value> = down.iter().map(|(p, n)| json!([(100 - *p) as f64 / 100.0, n])).collect();
         Book::parse(&json!({"updateTimestampMs": 1, "bids": bids, "asks": asks}), true, 1).unwrap()
+    }
+    /// 同一份盘口，换个时刻。
+    fn stamped(mut b: Book, at: i64, seen: i64) -> Book {
+        (b.at, b.seen) = (at, seen);
+        b
     }
     fn deal(at: i64, side: Side, price: u8, shares: u64) -> Trade {
         let leg = Leg { side, price: Cents(price).wei() as u128, shares: shares as u128 * ONE, who: [7; 20] };
@@ -836,6 +866,87 @@ mod tests {
         // 正好还剩 180 秒可以补，再晚一毫秒就冻结
         assert_eq!(s.pairs(T, T - 180_000).len(), 2);
         assert!(s.pairs(T, T - 179_999).is_empty(), "不足 180 秒连配对腿也不发");
+    }
+
+    #[test]
+    fn a_later_quote_on_the_other_side_meets_the_lead() {
+        let mut s = state(&[]);
+        let now = T - 300_000;
+        open(&mut s, T);
+        warm(&mut s, now, -8.0);
+        feed(&mut s, T, now, vec![deal(now - 5_000, Side::Down, 48, 10)]);
+        let wants: Vec<Want> = s.check(T, 300, now, None).into_iter().filter(|w| w.group == Group::B).collect();
+        let prices = s.rules.prices();
+        let calm = book(&[(51, 25), (50, 9)], &[(48, 70)]);
+        assert!(place(&mut s, T, &wants, now, &calm).is_empty());
+        // 对面挂出买跌 49¢：和我们的买涨 51¢ 正好凑成 100¢。真有我们这张单就成交了，公开成交里不会有
+        let quote = |at: i64, n: u64| stamped(book(&[(50, 9)], &[(49, n), (48, 70)]), at, at + 90);
+        let r = s.rounds.get_mut(&T).unwrap();
+        assert!(!r.show(stamped(calm.clone(), now + 1_000, now + 1_000), &prices), "没有对上的不算");
+        assert!(r.show(quote(now + 20_000, 12), &prices));
+        assert!(!r.show(quote(now + 21_000, 12), &prices) && !r.show(quote(now + 19_000, 90), &prices), "没变多的、比手上旧的不算");
+        for scene in Scene::ALL {
+            let o = &r.stake(Group::B, scene).orders[0];
+            assert_eq!(o.fills, [Fill { at: now + 20_000, seen: now + 20_090, shares: 12 * ONE, quote: true }], "{scene:?}");
+        }
+        // 和扫到的一样：马上按 12 份补反向
+        let more = s.pairs(T, now + 21_000);
+        assert!(
+            more.len() == 2 && more.iter().all(|w| (w.side, w.price, w.shares) == (Side::Down, Cents(48), Shares::whole(12))),
+            "{more:?}"
+        );
+        // 撤掉以后再对上的不算
+        let r = s.rounds.get_mut(&T).unwrap();
+        r.pull(&Group::NEAR, now + 30_000);
+        r.confirm(&Group::NEAR, now + 30_100);
+        r.show(quote(now + 40_000, 500), &prices);
+        assert_eq!(r.stake(Group::B, Scene::Strict).orders[0].filled(), Shares::whole(12));
+    }
+
+    #[test]
+    fn late_or_crossing_orders_are_not_placed() {
+        let mut s = state(&[]);
+        open(&mut s, T);
+        let w = Want { group: Group::Twin, scene: Scene::Strict, lead: true, side: Side::Up, price: Cents(48), shares: Shares::whole(40) };
+        let calm = book(&[(47, 5)], &[(47, 5)]);
+        // 检查时点正好是 180 秒，回应晚几百毫秒没关系；排队等到 177 秒以内就不挂了
+        let why = s.place(T, &w, T - 180_000, T - 176_900, &calm).unwrap_err();
+        assert!(why.starts_with("轮到时已经过了截止"), "{why}");
+        // 推送过来的盘口比回应还新，而且已经会吃单：不挂
+        let prices = s.rules.prices();
+        s.rounds.get_mut(&T).unwrap().show(stamped(book(&[], &[(52, 3)]), 2, 2), &prices);
+        assert!(s.place(T, &w, T - 180_000, T - 179_700, &calm).unwrap_err().starts_with("会立刻成交"));
+        s.rounds.get_mut(&T).unwrap().show(stamped(calm.clone(), 3, 3), &prices);
+        assert!(s.place(T, &w, T - 180_000, T - 179_700, &calm).is_ok());
+    }
+
+    #[test]
+    fn rebates_follow_each_protocol() {
+        let mut r = Round::new(1, T, "x".into(), "5".into());
+        r.fee_bps = 200;
+        let fills = vec![Fill { at: 5, seen: 6, shares: 40 * ONE, quote: false }];
+        let o = Order {
+            lead: true,
+            side: Side::Up,
+            price: 48,
+            shares: 40 * ONE,
+            sent: 1,
+            live: 2,
+            ahead: 0,
+            pulled: 0,
+            gone: 0,
+            fills,
+            left: 0,
+        };
+        // 旧协议：2% × min(p, 1 − p)；新协议：2% ×（p(1 − p)）^指数。返其中的 25%
+        let near = |r: &Round, want: f64| {
+            assert!((rebate(r, std::slice::from_ref(&o)) - want).abs() < 1e-12, "{}", rebate(r, std::slice::from_ref(&o)))
+        };
+        near(&r, 0.25 * 0.02 * 0.48 * 40.0);
+        r.v2 = true;
+        near(&r, 0.25 * 0.02 * 0.2496 * 40.0);
+        r.fee_exp = 2;
+        near(&r, 0.25 * 0.02 * 0.2496 * 0.2496 * 40.0);
     }
 
     #[test]
@@ -978,11 +1089,12 @@ mod tests {
             ahead: 7 * ONE + 1,
             pulled: 3,
             gone: 4,
-            fills: vec![Fill { at: 5, seen: 6, shares: ONE / 3 }],
+            fills: vec![Fill { at: 5, seen: 6, shares: ONE / 3, quote: true }, Fill { at: 7, seen: 8, shares: 1, quote: false }],
             left: 0,
         };
         let text = serde_json::to_string(&o).unwrap();
         assert!(text.contains("\"ahead\":\"7000000000000000001\"") && text.contains("\"side\":\"down\""), "{text}");
+        assert_eq!(text.matches("quote").count(), 1, "只有撞上来的才写");
         assert_eq!(serde_json::from_str::<Order>(&text).unwrap(), o);
     }
 }

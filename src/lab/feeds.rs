@@ -27,13 +27,32 @@ const CONNECT: Duration = Duration::from_secs(8);
 const HISTORY_S: i64 = 7_200;
 const KLINES: i64 = 1_000;
 
+/// 连接好好地用满这么久，下次断了才从头算等待：一连上就断的不能一秒连几次。
+const CALM: Duration = Duration::from_secs(60);
+
 /// 重连的等待：第一次马上，之后 1、2、4、8 秒，再往后每 10 秒，加一点随机。
-struct Backoff(u32);
+struct Backoff {
+    tries: u32,
+    since: tokio::time::Instant,
+}
 
 impl Backoff {
+    fn new() -> Backoff {
+        Backoff { tries: 0, since: tokio::time::Instant::now() }
+    }
+    /// 刚连上。
+    fn connected(&mut self) {
+        self.since = tokio::time::Instant::now();
+    }
+    /// 收到了有用的数据。
+    fn working(&mut self, s: &Session) {
+        if self.since.elapsed() >= s.clock.real(CALM) {
+            self.tries = 0;
+        }
+    }
     async fn wait(&mut self, s: &Session) {
-        let base = if self.0 == 0 { 0 } else { (1_000 << (self.0 - 1).min(4)).min(10_000) };
-        self.0 += 1;
+        let base = if self.tries == 0 { 0 } else { (1_000 << (self.tries - 1).min(4)).min(10_000) };
+        self.tries += 1;
         let mut r = [0u8; 2];
         let _ = getrandom::fill(&mut r);
         s.clock.sleep_ms(base + (u16::from_le_bytes(r) % 500) as i64).await;
@@ -63,7 +82,7 @@ struct Bar<'a> {
 }
 
 pub async fn prices(s: Arc<Session>) {
-    let mut pause = Backoff(0);
+    let mut pause = Backoff::new();
     for nth in 0.. {
         let host = &s.set.binance_ws[nth % s.set.binance_ws.len()];
         let why = match follow(&s, host, &mut pause).await {
@@ -79,6 +98,7 @@ enum Never {}
 
 async fn follow(s: &Session, host: &str, pause: &mut Backoff) -> Result<Never, String> {
     let mut sock = Socket::connect(&format!("{host}/ws/btcusdt@kline_1s"), &[], s.clock.real(CONNECT)).await?;
+    pause.connected();
     loop {
         let text = tokio::time::timeout(s.clock.real(PRICE_QUIET), sock.next()).await.map_err(|_| "10 秒没有收到秒线".to_string())??;
         let seen = s.clock.now_us();
@@ -92,7 +112,7 @@ async fn follow(s: &Session, host: &str, pause: &mut Backoff) -> Result<Never, S
         s.links.delay(Feed::Price, seen - k.event * 1000);
         s.links.arrived(Feed::Price, second, k.event, seen);
         feed(s, second, close, seen / 1000).await?;
-        pause.0 = 0;
+        pause.working(s);
     }
 }
 
@@ -182,7 +202,7 @@ pub async fn books(s: Arc<Session>) {
         s.links.down(Feed::Book, s.now(), "没有推送接口，改用轮询");
         std::future::pending::<()>().await;
     }
-    let mut pause = Backoff(0);
+    let mut pause = Backoff::new();
     loop {
         let why = match watch(&s, &mut pause).await {
             Ok(never) => match never {},
@@ -197,7 +217,7 @@ async fn watch(s: &Session, pause: &mut Backoff) -> Result<Never, String> {
     let key = [("x-api-key", s.key.clone())];
     let headers = if s.key.is_empty() { &key[..0] } else { &key[..] };
     let mut sock = Socket::connect(&s.set.predict_ws, headers, s.clock.real(CONNECT)).await?;
-    s.links.up(Feed::Book, s.now(), &s.db);
+    pause.connected();
     // 市场 → 是不是还在等订阅后的第一份（那一份是现状，不算延迟）
     let mut on: BTreeMap<String, bool> = BTreeMap::new();
     let mut asked = 0;
@@ -219,10 +239,12 @@ async fn watch(s: &Session, pause: &mut Backoff) -> Result<Never, String> {
         tokio::select! {
             got = sock.next() => {
                 heard = tokio::time::Instant::now();
-                pause.0 = 0;
                 if let Some(answer) = hear(s, &got?, &mut on)? {
                     sock.say(&answer);
                 }
+                // 收到第一条正常的消息才算通了：光连上不算，这时近处的盘口还靠轮询
+                s.links.up(Feed::Book, s.now(), &s.db);
+                pause.working(s);
             }
             _ = s.wanted.notified() => {}
             _ = tokio::time::sleep_until(quiet) => return Err("40 秒没有任何消息".into()),
@@ -258,20 +280,16 @@ fn hear(s: &Session, text: &Bytes, on: &mut BTreeMap<String, bool>) -> Result<Op
     let Some(book) = Book::parse(data, r.yes_up, now) else { return Err("推送的盘口读不懂".into()) };
     if !std::mem::take(first) && book.at > 0 {
         s.links.delay(Feed::Book, seen - book.at * 1000);
-        // 两地各跑一份时比同一条消息：两边按同样的规则只留五分之一
-        if book.at % 5 == 0 {
-            s.links.arrived(Feed::Book, id.parse().unwrap_or(0), book.at, seen);
-        }
+        s.links.arrived(Feed::Book, id.parse().unwrap_or(0), book.at, seen);
     }
-    // 有成交正在结算：马上去读成交记录，不等下一次轮询
+    // 有成交正在结算、对面撞上了模拟单：马上去读成交记录、该补反向就补，不等下一次轮询
     let settling = ["/settlementsPending/asks", "/settlementsPending/bids"]
         .iter()
         .any(|p| data.pointer(p).and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
     let last = data.pointer("/lastOrderSettled/id").and_then(Value::as_str).unwrap_or("").to_string();
     let moved = std::mem::replace(&mut r.last_settled, last.clone()) != last;
-    r.tape.show(book, &prices);
-    r.dirty = true;
-    let (start, poke) = (r.start, settling || moved);
+    let met = r.show(book, &prices);
+    let (start, poke) = (r.start, settling || moved || met);
     drop(st);
     if poke && start - now < NEAR_S * 1000 {
         s.bell(start).notify_one();

@@ -354,3 +354,78 @@ fn the_simulation_page_answers_while_it_is_off() {
     // 填错参数不影响实盘：没有进安全模式
     assert!(c.r.eng().live().config.safe.is_empty());
 }
+
+/// 应答原样留着字节：下载的文件不是文字。
+fn raw(at: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, String, Vec<u8>) {
+    let mut s = TcpStream::connect(at).unwrap();
+    let mut text = format!("{method} {path} HTTP/1.1\r\nhost: {at}\r\nconnection: close\r\ncontent-length: {}\r\n", body.len());
+    headers.iter().for_each(|(k, v)| text += &format!("{k}: {v}\r\n"));
+    s.write_all(format!("{text}\r\n").as_bytes()).unwrap();
+    let _ = s.write_all(body);
+    let mut out = vec![];
+    let _ = s.read_to_end(&mut out);
+    let cut = out.windows(4).position(|w| w == b"\r\n\r\n").expect("没有应答头");
+    let head = String::from_utf8_lossy(&out[..cut]).to_string();
+    let status = head.split(' ').nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+    (status, head, out[cut + 4..].to_vec())
+}
+
+#[test]
+fn two_machines_compare_through_the_console() {
+    use preopen::lab::db::LabDb;
+    let dir = tempfile::tempdir().unwrap();
+    // 东京、新加坡各一本账：同样的两千条秒线，新加坡每条晚 30 毫秒收到；盘口只有东京有
+    let book = |name: &str, node: &str, late_us: i64| {
+        let path = dir.path().join(name);
+        let (db, _) = LabDb::open(&path, &json!({}), node, NOON, "2026-12-23", 10).unwrap();
+        db.arrivals((0..2_000).map(|i| ("price", i, NOON + i * 1000, (NOON + i * 1000) * 1000 + 40_000 + late_us)).collect());
+        if late_us == 0 {
+            db.arrivals(vec![("book", 7, NOON, NOON * 1000 + 5_000)]);
+        }
+        db.outage(NOON, "price", 61_000, "对方断开".into());
+        db.delays("2026-12-23".into(), vec![("price", json!({"early": 0, "rows": [[40_000 + late_us, 2_000]]}).to_string())]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(db.flush()).unwrap();
+        db.close();
+        path
+    };
+    let leak = |p: std::path::PathBuf| -> &'static str { Box::leak(p.display().to_string().into_boxed_str()) };
+    let tokyo = leak(book("tokyo.sqlite3", "东京", 0));
+    let singapore = leak(book("singapore.sqlite3", "新加坡", 30_000));
+    let far = console(&[("LAB_DB", singapore), ("LAB_NODE", "新加坡")]);
+    let near = console(&[("LAB_DB", tokyo), ("LAB_NODE", "东京")]);
+
+    // 只读账号不能下载；管理员从新加坡那台的页面下载
+    let (cookie, _) = login(far.at, "viewer-password-1");
+    assert_eq!(raw(far.at, "GET", "/api/lab/file?what=compare", &[("cookie", &cookie)], b"").0, 403);
+    let (cookie, _) = login(far.at, "admin-password-1");
+    let (status, head, file) = raw(far.at, "GET", "/api/lab/file?what=compare", &[("cookie", &cookie)], b"");
+    assert!(status == 200 && file.starts_with(b"SQLite format 3"), "{head}");
+    assert!(head.contains(&format!("content-length: {}", file.len())) && head.contains("filename*=UTF-8''lab-%E6%96%B0"), "{head}");
+    let (status, _, whole) = raw(far.at, "GET", "/api/lab/file?what=all", &[("cookie", &cookie)], b"");
+    assert!(status == 200 && whole.len() > file.len(), "完整副本里还有成绩和原始数据的表");
+
+    // 传到东京那台比
+    let (cookie, csrf) = login(near.at, "admin-password-1");
+    let send = |body: &[u8], csrf: &str| {
+        let (status, _, out) = raw(near.at, "POST", "/api/lab/compare", &[("cookie", &cookie), ("x-csrf", csrf)], body);
+        (status, serde_json::from_slice::<Value>(&out).unwrap_or_default())
+    };
+    let (status, v) = send(&file, &csrf);
+    assert_eq!((status, v["first"].as_str(), v["second"].as_str()), (200, Some("东京"), Some("新加坡")), "{v}");
+    let price = &v["pairs"][0];
+    assert_eq!((price["count"].as_u64(), price["p50"].as_f64(), price["ahead"].as_f64()), (Some(2_000), Some(-30.0), Some(1.0)), "{price}");
+    assert_eq!(v["pairs"][1]["count"].as_u64(), Some(0), "盘口只有一台收到");
+    let side = v["sides"].as_array().unwrap().iter().find(|x| x["node"] == "新加坡" && x["name"] == "币安秒线").unwrap();
+    assert!((side["p99"].as_f64().unwrap() - 70.0).abs() < 0.2 && side["drops"] == 1 && side["down_ms"] == 61_000, "{side}");
+    // 文字版（命令行用）说的是同一件事
+    let text = preopen::lab::view::compare_text(&v);
+    assert!(text.contains("2000 条，P50 -30.0 毫秒") && text.contains("东京 先到的占 100.0%"), "{text}");
+
+    // 不是模拟账本的、没带口令牌的都不收；用完不留临时文件
+    let (status, v) = send(b"PK not a database at all, just some bytes", &csrf);
+    assert!(status == 400 && v["error"].as_str().unwrap().contains("不是模拟的对比文件"), "{v}");
+    assert_eq!(send(&file, "wrong").0, 403);
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().file_name()).collect();
+    assert!(!left.iter().any(|f| f.to_string_lossy().ends_with(".tmp")), "{left:?}");
+}

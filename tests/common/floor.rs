@@ -190,8 +190,9 @@ impl Tale {
                 "0x9999999999999999999999999999999999999999",
                 format!("0xt{id}-{i}"),
             );
-            let row = |makers: Vec<Value>| {
-                let mut v = json!({"transactionHash": format!("0x{id:x}{i:060x}"), "settlementId": settlement, "executedAt": super::sim::rfc3339(done).replace('Z', ".000Z"),
+            let row = |makers: Vec<Value>, piece: usize| {
+                let settlement = format!("{}{piece:x}", &settlement[..settlement.len() - 1]);
+                let mut v = json!({"transactionHash": format!("0x{:x}{id:x}{i:060x}", 9 - piece.min(8)), "settlementId": settlement, "executedAt": super::sim::rfc3339(done).replace('Z', ".000Z"),
                                    "amountFilled": (whole as u128 * ONE).to_string(), "priceExecuted": "480000000000000000", "taker": taker.clone(), "makers": makers});
                 if v2 {
                     v["marketId"] = json!(id);
@@ -201,11 +202,18 @@ impl Tale {
                 v
             };
             let list: Vec<Value> = legs.iter().enumerate().map(|(k, l)| maker(k, l)).collect();
-            if v2 {
-                out.push(row(list));
-            } else {
+            if !v2 {
                 // 旧协议的记录一张挂单一条
-                out.extend(list.into_iter().map(|m| row(vec![m])));
+                out.extend(list.into_iter().map(|m| row(vec![m], 0)));
+            } else if i % 3 == 0 {
+                out.push(row(list, 0));
+            } else {
+                // 一张吃单按价位拆成几笔上链；交易哈希没有先后，更深的那笔反而排在前面
+                let mut pieces: BTreeMap<u8, Vec<Value>> = BTreeMap::new();
+                for (l, m) in legs.iter().zip(list) {
+                    pieces.entry(l.0).or_default().push(m);
+                }
+                out.extend(pieces.into_values().rev().enumerate().map(|(k, part)| row(part, k)));
             }
         }
         out.reverse();

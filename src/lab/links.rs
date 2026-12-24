@@ -53,6 +53,8 @@ struct Line {
     hist: Histogram<u64>,
     /// 收到时本机时间还没到对方写的时刻：两边时钟没对准。
     early: u64,
+    /// 没带精确时刻、只好用别的时刻代替的。
+    rough: u64,
     /// 连着没有；从什么时候起。
     up: bool,
     since: i64,
@@ -74,17 +76,18 @@ fn fresh() -> Histogram<u64> {
 /// 分布写成 [[微秒, 次数], …]。
 fn pack(l: &Line) -> String {
     let rows: Vec<Value> = l.hist.iter_recorded().map(|x| json!([x.value_iterated_to(), x.count_at_value()])).collect();
-    json!({"early": l.early, "rows": rows}).to_string()
+    json!({"early": l.early, "rough": l.rough, "rows": rows}).to_string()
 }
 
-/// 读回来并进 `into`；返回早到的次数。
-pub fn unpack(v: &Value, into: &mut Histogram<u64>) -> u64 {
+/// 读回来并进 `into`；返回（早到的次数, 时刻不精确的次数）。
+pub fn unpack(v: &Value, into: &mut Histogram<u64>) -> (u64, u64) {
     for row in v.get("rows").and_then(Value::as_array).into_iter().flatten() {
         if let (Some(us), Some(n)) = (row.get(0).and_then(Value::as_u64), row.get(1).and_then(Value::as_u64)) {
             let _ = into.record_n(us.max(1), n);
         }
     }
-    v.get("early").and_then(Value::as_u64).unwrap_or(0)
+    let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    (n("early"), n("rough"))
 }
 
 /// 一份分布的分位数（毫秒）。
@@ -97,8 +100,8 @@ impl Links {
     pub fn new(now: i64, kept: &[(String, Value)]) -> Links {
         let line = |f: Feed| {
             let mut hist = fresh();
-            let early = kept.iter().find(|k| k.0 == f.key()).map_or(0, |k| unpack(&k.1, &mut hist));
-            Mutex::new(Line { hist, early, up: false, since: now, last: 0, error: String::new() })
+            let (early, rough) = kept.iter().find(|k| k.0 == f.key()).map_or((0, 0), |k| unpack(&k.1, &mut hist));
+            Mutex::new(Line { hist, early, rough, up: false, since: now, last: 0, error: String::new() })
         };
         Links { day: Mutex::new(beijing_day(now)), lines: Feed::ALL.map(line).into(), seen: Mutex::default() }
     }
@@ -113,13 +116,20 @@ impl Links {
         l.early += u64::from(us < 0);
         let _ = l.hist.record(us.clamp(1, 3_600_000_000) as u64);
     }
+    /// 刚才那条没带精确时刻。
+    pub fn rough(&self, f: Feed) {
+        self.line(f).lock().rough += 1;
+    }
     /// 有动静：最近一次收到东西的时刻。
     pub fn alive(&self, f: Feed, now: i64) {
         self.line(f).lock().last = now;
     }
     /// 存一条到达记录，给两地对比用。`server` 毫秒，`seen` 微秒。
+    /// 盘口推送太多，只存八分之一：按对方写的时刻挑，两台机器挑中的是同一批。
     pub fn arrived(&self, f: Feed, id: i64, server: i64, seen: i64) {
-        self.seen.lock().push((f.key(), id, server, seen));
+        if f != Feed::Book || (server as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61 == 0 {
+            self.seen.lock().push((f.key(), id, server, seen));
+        }
     }
 
     /// 连上了：断过的记下断了多久。
@@ -160,7 +170,7 @@ impl Links {
             *day = today;
             for l in &self.lines {
                 let mut l = l.lock();
-                (l.hist, l.early) = (fresh(), 0);
+                (l.hist, l.early, l.rough) = (fresh(), 0, 0);
             }
         }
         let list = std::mem::take(&mut *self.seen.lock());

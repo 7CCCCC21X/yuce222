@@ -578,6 +578,14 @@ fn lab(secs: u64, speed: f64, seed: u64) {
         (b.r.clock.now_ms() - NOON) as f64 / 3_600_000.0,
         b.count("SELECT COUNT(*) FROM links")
     );
+    let minutes = (b.r.clock.now_ms() - NOON) as f64 / 60_000.0;
+    let per = |kinds: &[&str]| kinds.iter().map(|k| b.r.sim.seen(k).len()).sum::<usize>() as f64 / minutes;
+    println!(
+        "平均每分钟读 Predict {:.1} 次：Trading 类 {:.1}（成交、单场盘口），General 类 {:.1}（场次、批量盘口、结果）",
+        per(&["matches", "book", "books", "category", "market", "series"]),
+        per(&["matches", "book"]),
+        per(&["books", "category", "market", "series"])
+    );
     println!("{}", b.recheck());
     println!("和模拟交易所逐笔核对 {} 处，全部一致", b.against_the_floor());
     b.no_orders();

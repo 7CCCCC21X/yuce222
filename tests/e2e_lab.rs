@@ -52,7 +52,8 @@ fn the_groups_run_side_by_side_without_a_single_order() {
     let files = preopen::lab::view::export(&b.r.dir.path().join("lab.sqlite3"), &dir).unwrap();
     assert_eq!(files.len(), 7, "{files:?}");
     let same = preopen::lab::view::compare(&dir.join("lab.sqlite3"), &dir.join("lab.sqlite3")).unwrap();
-    assert!(same.contains("P50 +0.0 毫秒"), "{same}");
+    assert!(same["pairs"][0]["count"].as_u64().unwrap() > 1_000 && same["pairs"][0]["p99"] == 0.0, "{same}");
+    assert!(same["pairs"][1]["count"].as_u64().unwrap() > 10, "盘口抽样存下的：{same}");
 }
 
 #[test]
@@ -269,4 +270,54 @@ fn real_orders_are_left_alone() {
     // 自己实盘账户的地址记下来了，算参考价时剔除
     let tape: Vec<u8> = b.db().query_row("SELECT tape FROM rounds LIMIT 1", [], |r| r.get(0)).unwrap();
     assert_eq!(unsqueeze(&tape).unwrap()["own"][0].as_str().unwrap(), eng.wallet.maker_text().to_lowercase());
+}
+
+#[test]
+fn a_push_that_never_works_is_not_hammered() {
+    // 盘口推送握手能成、随后就断；后来换成订阅一律被拒：都不能一秒连几次，近处的盘口要改靠轮询
+    let mut b = Bench::prepare(40.0, &[]);
+    b.push.sick.store(1, Ordering::Relaxed);
+    b.r.start();
+    let start = NOON + 15 * M;
+    b.run_to(start - 430_000);
+    let hands = |b: &Bench| b.push.hands.load(Ordering::Relaxed);
+    let (began, books) = (hands(&b), b.r.sim.seen("books").len());
+    assert!((5..60).contains(&began), "七分多钟连了 {began} 次");
+    b.push.sick.store(2, Ordering::Relaxed);
+    b.run_to(start - 130_000);
+    let more = hands(&b) - began;
+    assert!((5..40).contains(&more), "五分钟连了 {more} 次");
+    assert!(b.r.sim.seen("books").len() > books + 40, "近处的盘口每 5 秒查一次");
+    // 好了以后接着用推送
+    b.push.sick.store(0, Ordering::Relaxed);
+    b.run_to(start + 17 * M);
+    b.settle();
+    assert!(b.push.sent.load(Ordering::Relaxed) > 100);
+    assert_eq!(b.orders("A2", "strict")[&start].0.len(), 2, "没有推送也照挂");
+    assert!(b.count("SELECT COUNT(*) FROM links WHERE kind='book'") <= 2, "连不上的这一段只算断了一次");
+    b.recheck();
+    b.against_the_floor();
+    b.no_orders();
+}
+
+#[test]
+fn a_hanging_answer_and_late_records_are_dealt_with() {
+    let b = Bench::new(40.0, &[("LAB_SHARES", "900"), ("LAB_MAX_RISK_USD", "5000"), ("LAB_A_MAX_RISK_USD", "50000")]);
+    let start = NOON + 15 * M;
+    // 撤单那一刻的请求挂住不回：两秒后再发的那次先回来，就算撤掉了，不等前一次
+    b.run_to(start - 60_900);
+    b.r.sim.fault("matches", Fault::Slow(9_000), 100);
+    b.run_to(start - 59_400);
+    b.r.sim.clear_faults();
+    // 开场前最后那几笔成交，接口过了一分钟才收录：收尾时还查不到，结算前再读一遍才有
+    b.run_to(start - 15_000);
+    let slug = format!("btc-updown-5m-{}", start / 1000);
+    b.r.sim.st.lock().slow_index.insert(slug, 60_000);
+    b.run_to(start + 12 * M);
+    b.settle();
+    let (o, _) = b.orders("A2", "strict")[&start].clone();
+    assert!(!o.is_empty() && o.iter().all(|x| x.pulled == 0 || (1_500..4_500).contains(&(x.gone - x.pulled))), "{o:?}");
+    b.recheck();
+    b.against_the_floor();
+    b.no_orders();
 }

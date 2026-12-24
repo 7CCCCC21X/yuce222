@@ -5,9 +5,12 @@
 //! 回放分两种情景：
 //! - 保守：挂上那一刻同价的量全排在自己前面，只有实际扫过这一档的成交才往前挪；
 //! - 宽松：盘口上这一档减少的量里，成交解释不了的都当作排在前面的人撤了单。
+//!
+//! 还有一种成交在公开记录里看不到：我们挂着“买涨 51¢”，对面后来挂出“买跌 49¢”。真有我们这张单，它一来就
+//! 凑成 100¢ 和我们成交；没有我们，它就停在盘口上。两种情景都按成交算，另外记一笔（[`Fill::quote`]）。
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,7 +42,7 @@ pub struct Leg {
 pub struct Trade {
     /// 去重用。
     pub id: String,
-    /// 同一笔吃单的几条记录归成一次扫单。
+    /// 同一张吃单的几条记录归成一次扫单：一张单只在刚到的时候吃一次，拆成几笔上链也还是它。
     pub sweep: String,
     /// 撮合时刻：结算编号里带着；没有时用上链时刻。
     pub at: i64,
@@ -168,9 +171,10 @@ pub fn parse_matches(body: &[u8], tokens: &[String; 2], seen: i64) -> Result<(Ve
             legs.push(r.taker.leg(tokens, true).ok_or("成交记录的吃单方读不懂")?);
         }
         let first = r.makers.first().map_or("", |m| m.hash.as_ref());
+        let taker = if r.taker.hash.is_empty() { &r.transaction_hash } else { &r.taker.hash };
         out.push(Trade {
             id: format!("{}:{settlement}:{}:{first}", r.transaction_hash, r.taker.hash),
-            sweep: format!("{}:{}", r.transaction_hash, r.taker.hash),
+            sweep: taker.to_string(),
             at: matched_at(settlement, done).unwrap_or(done),
             done,
             seen,
@@ -244,14 +248,21 @@ impl Book {
     pub fn ask(&self, side: Side) -> Option<u128> {
         self.bids(side.other()).first().map(|x| ONE - x.0)
     }
+    /// 对面挂着、和“以 `price` 买 `side`”凑得上 100¢ 的量。
+    pub fn facing(&self, side: Side, price: Cents) -> u128 {
+        let least = ONE - price.wei() as u128;
+        self.bids(side.other()).iter().take_while(|x| x.0 >= least).map(|x| x.1).sum()
+    }
     /// 以这个价挂买单会不会马上成交。
     pub fn crosses(&self, side: Side, price: Cents) -> bool {
-        self.ask(side).is_some_and(|a| a <= price.wei() as u128)
+        self.facing(side, price) > 0
     }
 }
 
 /// 一档挂单量的变化：（时刻, 那时的量）。一秒里变几次只留最后一次。
 pub type Path = Vec<(i64, u128)>;
+/// 对面会撞上来的量的变化：（时刻, 那时的量, 本机收到的时刻）。每次都留：一闪而过的也会和我们成交。
+pub type Facing = Vec<(i64, u128, i64)>;
 
 #[derive(Clone, Debug, Default)]
 pub struct Tape {
@@ -259,6 +270,8 @@ pub struct Tape {
     pub trades: Vec<Trade>,
     pub book: Option<Book>,
     pub levels: BTreeMap<(Side, Cents), Path>,
+    /// 模拟单挂着的那几档，对面撞上来过多少。没撞过的不记。
+    pub facing: BTreeMap<(Side, Cents), Facing>,
 }
 
 impl Tape {
@@ -286,6 +299,17 @@ impl Tape {
         }
         self.book = Some(book);
         true
+    }
+
+    /// 按手上最新的盘口，记下对面撞上这一档的量。返回有没有变多。
+    pub fn face(&mut self, side: Side, price: Cents) -> bool {
+        let Some(b) = &self.book else { return false };
+        let size = b.facing(side, price);
+        let last = self.facing.get(&(side, price)).and_then(|p| p.last()).map_or(0, |l| l.1);
+        if size != last {
+            self.facing.entry((side, price)).or_default().push((b.at, size, b.seen));
+        }
+        size > last
     }
 
     /// 最近一条成交的上链时刻。
@@ -321,6 +345,9 @@ pub struct Fill {
     pub seen: i64,
     #[serde(with = "wei_text")]
     pub shares: u128,
+    /// 对面的报价撞上来的，不是公开成交里扫到的。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quote: bool,
 }
 
 /// 大整数在 JSON 里写成字符串，Python 读回来不丢精度。
@@ -344,7 +371,8 @@ struct Sweep {
 
 fn sweeps(o: &Rest, trades: &[Trade]) -> Vec<Sweep> {
     let price = o.price.wei() as u128;
-    let mut out: Vec<(&str, Sweep)> = vec![];
+    let mut out: Vec<Sweep> = vec![];
+    let mut index: HashMap<&str, usize> = HashMap::new();
     for t in trades {
         let (mut level, mut deeper) = (0, 0);
         for l in t.legs.iter().filter(|l| l.side == o.side) {
@@ -357,13 +385,14 @@ fn sweeps(o: &Rest, trades: &[Trade]) -> Vec<Sweep> {
         if level + deeper == 0 {
             continue;
         }
-        // 同一笔吃单拆成几条记录的，时刻最多差几毫秒：往回找最近的几条就够
-        match out.iter_mut().rev().take(16).find(|(id, _)| *id == t.sweep) {
-            Some((_, s)) => (s.level, s.deeper, s.seen) = (s.level + level, s.deeper + deeper, s.seen.max(t.seen)),
-            None => out.push((&t.sweep, Sweep { at: t.at, seen: t.seen, level, deeper })),
+        // 时刻取最早的那条
+        let i = *index.entry(&t.sweep).or_insert(out.len());
+        match out.get_mut(i) {
+            Some(s) => (s.level, s.deeper, s.seen) = (s.level + level, s.deeper + deeper, s.seen.max(t.seen)),
+            None => out.push(Sweep { at: t.at, seen: t.seen, level, deeper }),
         }
     }
-    out.into_iter().map(|x| x.1).collect()
+    out
 }
 
 /// 回放时一张单的进展。
@@ -381,11 +410,26 @@ impl Line<'_> {
     fn on(&self, at: i64) -> bool {
         self.rest.live < at && at <= self.rest.off
     }
+    fn fill(&mut self, at: i64, seen: i64, shares: u128, quote: bool) {
+        if shares > 0 {
+            self.left -= shares;
+            self.fills.push(Fill { at, seen, shares, quote });
+        }
+    }
+}
+
+/// 按时间发生的事。同一刻先算成交，再看盘口。
+enum Event<'a> {
+    Sweep(&'a Sweep),
+    /// 对面会撞上来的量变成了多少、什么时候收到的。
+    Facing(u128, i64),
+    /// 我们这一档的量变成了多少。
+    Level(u128),
 }
 
 /// 回放同一边、同一价的几张单（按挂上的先后）：各在哪些时刻成交多少，最后前面还排着多少。
 /// 一笔吃单的量只有一份：先到先得，前一张没吃满，后一张就轮不到。`path` 有值 = 宽松情景。
-pub fn replay(orders: &[Rest], trades: &[Trade], path: Option<&[(i64, u128)]>) -> Vec<(Vec<Fill>, u128)> {
+pub fn replay(orders: &[Rest], trades: &[Trade], facing: &[(i64, u128, i64)], path: Option<&[(i64, u128)]>) -> Vec<(Vec<Fill>, u128)> {
     let Some(first) = orders.first() else { return vec![] };
     let list = sweeps(first, trades);
     // 截至某个时刻，这一档一共被吃掉多少
@@ -401,40 +445,54 @@ pub fn replay(orders: &[Rest], trades: &[Trade], path: Option<&[(i64, u128)]>) -
         0 => 0,
         i => eaten[i - 1].1,
     };
+    let mut events: Vec<(i64, u8, Event)> = list.iter().map(|s| (s.at, 0, Event::Sweep(s))).collect();
+    events.extend(facing.iter().map(|(at, size, seen)| (*at, 1, Event::Facing(*size, *seen))));
+    events.extend(path.unwrap_or(&[]).iter().map(|(at, size)| (*at, 2, Event::Level(*size))));
+    events.sort_by_key(|e| (e.0, e.1));
+
     let mut lines: Vec<Line> =
         orders.iter().map(|o| Line { rest: o, ahead: o.ahead, left: o.shares, fills: vec![], before: (o.live, o.ahead) }).collect();
-    let take = |s: &Sweep, lines: &mut [Line]| {
-        // 这一笔里已经被自己前面的单吃掉的
-        let mut mine = 0;
-        let mut full = true;
-        for l in lines.iter_mut().filter(|l| l.on(s.at)) {
-            // 扫到了更深的档：这一档一定已经全部吃完，更深那部分本来会先轮到我们
-            let open = s.level.saturating_sub(l.ahead) + s.deeper;
-            let got = if full { open.saturating_sub(mine).min(l.left) } else { 0 };
-            l.ahead = if s.deeper > 0 { 0 } else { l.ahead.saturating_sub(s.level) };
-            if got > 0 {
-                l.left -= got;
-                mine += got;
-                l.fills.push(Fill { at: s.at, seen: s.seen, shares: got });
+    // 对面现在挂着的量里，已经和我们成交掉的
+    let mut met = 0;
+    for (at, _, e) in events {
+        let here = lines.iter_mut().filter(|l| l.on(at));
+        match e {
+            Event::Sweep(s) => {
+                // 这一笔里还没分掉的量：自己前面的单吃掉多少，就少多少
+                let mut whole = s.level + s.deeper;
+                let mut full = true;
+                for l in here {
+                    // 扫到了更深的档：这一档别人的量一定已经全部吃完，更深那部分本来会先轮到我们
+                    let others = if s.deeper > 0 { l.ahead.min(s.level) } else { l.ahead };
+                    let got = if full { whole.saturating_sub(others).min(l.left) } else { 0 };
+                    l.ahead = others.saturating_sub(whole);
+                    whole -= got;
+                    l.fill(at, s.seen, got, false);
+                    full &= l.left == 0;
+                }
             }
-            full &= l.left == 0;
-        }
-    };
-    let mut next = list.iter().peekable();
-    for (at, size) in path.unwrap_or(&[]) {
-        while let Some(s) = next.next_if(|s| s.at <= *at) {
-            take(s, &mut lines);
-        }
-        for l in lines.iter_mut().filter(|l| l.on(*at)) {
-            // 少掉的量里，附近的成交解释不了的，都当作前面的人撤了单
-            let traded = upto(at + SLACK_MS) - upto(l.before.0 - SLACK_MS);
-            l.ahead = l.ahead.saturating_sub(l.before.1.saturating_sub(*size).saturating_sub(traded));
-            // 排在前面的不可能比盘口上显示的还多
-            l.ahead = l.ahead.min(size + upto(at + SLACK_MS) - upto(*at));
-            l.before = (*at, *size);
+            Event::Facing(size, seen) => {
+                met = size.min(met);
+                for l in here.filter(|_| size > 0) {
+                    // 对面的单能停在这个价，说明我们这一档上已经没有别人了
+                    l.ahead = 0;
+                    let got = (size - met).min(l.left);
+                    met += got;
+                    l.fill(at, seen, got, true);
+                }
+            }
+            Event::Level(size) => {
+                for l in here {
+                    // 少掉的量里，附近的成交解释不了的，都当作前面的人撤了单
+                    let traded = upto(at + SLACK_MS) - upto(l.before.0 - SLACK_MS);
+                    l.ahead = l.ahead.saturating_sub(l.before.1.saturating_sub(size).saturating_sub(traded));
+                    // 排在前面的不可能比盘口上显示的还多
+                    l.ahead = l.ahead.min(size + upto(at + SLACK_MS) - upto(at));
+                    l.before = (at, size);
+                }
+            }
         }
     }
-    next.for_each(|s| take(s, &mut lines));
     lines.into_iter().map(|l| (l.fills, l.ahead)).collect()
 }
 
@@ -456,7 +514,7 @@ mod tests {
     }
     fn run(o: &Rest, trades: &[Trade], path: Option<&[(i64, u64)]>) -> (Vec<(i64, u64)>, u64) {
         let path: Option<Path> = path.map(|p| p.iter().map(|(t, n)| (*t, *n as u128 * ONE)).collect());
-        let (fills, ahead) = replay(&[*o], trades, path.as_deref()).remove(0);
+        let (fills, ahead) = replay(&[*o], trades, &[], path.as_deref()).remove(0);
         (fills.iter().map(|f| (f.at, (f.shares / ONE) as u64)).collect(), (ahead / ONE) as u64)
     }
 
@@ -499,7 +557,7 @@ mod tests {
         // 先后两张都在 48¢：一笔吃单的量先给第一张，剩下的才轮到第二张
         let (a, b) = (rest(48, 18, 10), Rest { live: 1_500, ..rest(48, 13, 10) });
         let go = |list: &[Trade], path: Option<&[(i64, u128)]>| -> Vec<Vec<u64>> {
-            replay(&[a, b], list, path).iter().map(|x| x.0.iter().map(|f| (f.shares / ONE) as u64).collect()).collect()
+            replay(&[a, b], list, &[], path).iter().map(|x| x.0.iter().map(|f| (f.shares / ONE) as u64).collect()).collect()
         };
         // 吃了 30 份：前面别人的 10，第一张 18，第二张只剩 2
         assert_eq!(go(&[sweep(2_000, &[(48, 30)])], None), [vec![18], vec![2]]);
@@ -508,13 +566,67 @@ mod tests {
         assert_eq!(go(&[sweep(2_000, &[(48, 10), (47, 15)]), sweep(3_000, &[(48, 9)])], None), [vec![15, 3], vec![6]]);
         // 第二张挂上之前的成交只归第一张
         assert_eq!(go(&[sweep(1_200, &[(48, 14)]), sweep(2_000, &[(48, 14)])], None), [vec![4, 14], vec![]]);
+        // 第一张吃掉的那部分，本来是别人的量：第二张前面还剩这么多没被吃掉
+        let behind = Rest { ahead: 25 * ONE, ..b };
+        let got = replay(&[a, behind], &[sweep(2_000, &[(48, 28)])], &[], None);
+        assert_eq!((got[0].1, got[1].1), (0, 15 * ONE), "28 份里 10 份给了前面的别人、18 份给了第一张");
+        // 扫穿了，但更深的量不够第一张吃：这一档还剩别人的一点
+        let got = replay(&[a, behind], &[sweep(2_000, &[(48, 25), (47, 6)])], &[], None);
+        assert_eq!((got[0].1, got[1].1, got[1].0.len()), (0, 12 * ONE, 0));
         // 前一张没满，后一张就算前面的量少也轮不到
         let late = Rest { ahead: 0, live: 1_500, ..b };
-        let got = replay(&[rest(48, 18, 100), late], &[sweep(2_000, &[(48, 50)])], None);
+        let got = replay(&[rest(48, 18, 100), late], &[sweep(2_000, &[(48, 50)])], &[], None);
         assert!(got[0].0.is_empty() && got[1].0.is_empty());
         // 宽松情景也一样：别人的 5 份先被吃掉，更深的 12 份两张合起来只分一次
         let all: u64 = go(&[sweep(2_000, &[(48, 5), (46, 12)])], Some(&[(1_900, 5 * ONE)])).concat().iter().sum();
         assert_eq!(all, 12);
+    }
+
+    #[test]
+    fn a_quote_from_the_other_side_would_have_met_us() {
+        // 我们挂着买涨 51¢；对面挂出买跌 49¢，公开成交里什么都没有
+        let o = rest(51, 40, 25);
+        let go = |orders: &[Rest], trades: &[Trade], facing: &[(i64, u64)], path: Option<&[(i64, u128)]>| -> Vec<Vec<(i64, u64, bool)>> {
+            let facing: Vec<(i64, u128, i64)> = facing.iter().map(|(t, n)| (*t, *n as u128 * ONE, t + 80)).collect();
+            let out = replay(orders, trades, &facing, path);
+            out.iter().map(|x| x.0.iter().map(|f| (f.at, (f.shares / ONE) as u64, f.quote)).collect()).collect()
+        };
+        assert_eq!(go(&[o], &[], &[(2_000, 30)], None), [[(2_000, 30, true)]], "能停在这个价，说明排在前面的都不在了");
+        assert_eq!(go(&[o], &[], &[(2_000, 30)], Some(&[(2_000, 0)])), [[(2_000, 30, true)]], "两种情景一样");
+        // 同一批量只成交一次：加到 35 只多 5；撤到 10 再加到 30，新来的只有 20
+        assert_eq!(go(&[o], &[], &[(2_000, 30), (3_000, 35)], None), [[(2_000, 30, true), (3_000, 5, true)]]);
+        assert_eq!(go(&[o], &[], &[(2_000, 12), (3_000, 10), (4_000, 30)], None), [[(2_000, 12, true), (4_000, 20, true)]]);
+        // 挂上之前、撤掉之后的不算；吃满了就停
+        assert_eq!(go(&[o], &[], &[(900, 30), (950, 0), (2_000, 90), (100_500, 200)], None), [[(2_000, 40, true)]]);
+        // 对面的单先吃掉别人的 25 份（公开成交里有），剩下的才停在盘口上撞我们
+        let ate = [sweep(2_000, &[(51, 25)])];
+        assert_eq!(go(&[o], &ate, &[(2_000, 12)], None), [[(2_000, 12, true)]]);
+        // 两张自己的单在同一档：先到先得
+        let later = Rest { live: 1_500, ..rest(51, 10, 0) };
+        assert_eq!(go(&[rest(51, 20, 0), later], &[], &[(2_000, 26)], None), [vec![(2_000, 20, true)], vec![(2_000, 6, true)]]);
+        // 撞过以后前面就没人了：接着扫过来的先轮到我们
+        assert_eq!(go(&[o], &[sweep(3_000, &[(51, 4)])], &[(2_000, 1), (2_500, 0)], None), [[(2_000, 1, true), (3_000, 4, false)]]);
+    }
+
+    #[test]
+    fn a_taker_settled_in_pieces_is_one_sweep() {
+        // 测试网真实的样子（2026-12-24）：一张吃单在同一毫秒拆成两笔上链，更深的那笔排在前面
+        let row = |tx: &str, settlement: &str, cents: u64, shares: &str| {
+            json!({"amountFilled": shares, "executedAt": "2026-12-24T03:14:21.000Z", "marketId": 5, "priceExecuted": "1", "settlementId": settlement, "transactionHash": tx,
+                   "makers": [{"amount": shares, "fee": "0", "hash": format!("0xm{cents}"), "positionId": "111", "price": format!("{cents}0000000000000000"), "side": "BID", "signer": "0x2cce9014b491FA1E231d05227C11813fDdC77208"}],
+                   "taker": {"amount": shares, "fee": "1", "hash": "0x3a0d", "positionId": "222", "price": format!("{}0000000000000000", 100 - cents), "side": "BID", "signer": "0xD6F3DfeA85866118880705cCCC30e61F4882C0E9"}})
+        };
+        let body = json!({"success": true, "cursor": null, "data": [
+            row("0x01", "01a2a60a-e0fe-7af1-a6ab-52f09b9d79b4", 47, "15000000000000000000"),
+            row("0x02", "01a2a60a-e0fe-7af1-a6ab-52e334910487", 48, "100000000000000000000")]});
+        let list = parse_matches(body.to_string().as_bytes(), &tokens(), 9).unwrap().0;
+        assert!(list[0].id != list[1].id && list[0].sweep == list[1].sweep && list[0].at == list[1].at);
+        let mut tape = Tape::default();
+        tape.add(list);
+        assert_eq!(tape.trades[0].legs[0].price, 47 * ONE / 100, "编号小的排在前面，正好是更深的那笔");
+        // 前面 100 份、扫过 100 份 48¢ 和 15 份 47¢：轮到我们的只有 15 份，不是 15 + 25
+        let o = Rest { live: tape.trades[0].at - 1_000, off: tape.trades[0].at + 1_000, ..rest(48, 40, 100) };
+        assert_eq!(run(&o, &tape.trades, None).0.iter().map(|f| f.1).collect::<Vec<_>>(), [15]);
     }
 
     #[test]
@@ -614,6 +726,7 @@ mod tests {
         assert_eq!((b.size(Side::Down, Cents(47)), b.size(Side::Up, Cents(46))), (7 * ONE, 0));
         assert_eq!((b.ask(Side::Up), b.ask(Side::Down)), (Some(52 * ONE / 100), Some(52 * ONE / 100)));
         assert!(!b.crosses(Side::Up, Cents(51)) && b.crosses(Side::Up, Cents(52)));
+        assert_eq!((b.facing(Side::Up, Cents(51)), b.facing(Side::Up, Cents(53))), (0, 30_199_260_000_000_000_000_000));
         // “是”是跌的市场：左右对调
         let c = Book::parse(&v, false, 9).unwrap();
         assert_eq!((c.size(Side::Down, Cents(48)), c.size(Side::Up, Cents(47))), (100 * ONE, 7 * ONE));

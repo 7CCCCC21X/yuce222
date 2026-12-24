@@ -106,6 +106,9 @@ impl LabSettings {
         }
         let card = get(env, "LAB_MARKET", "BTC-5M");
         let card = CardId::of_name(card).ok_or_else(|| format!("LAB_MARKET 不认识“{card}”，写法如 BTC-5M"))?;
+        if !card.get().key.starts_with("BTC-") {
+            return Err("LAB_MARKET 只能是比特币的卡：均线用的是币安 BTCUSDT".into());
+        }
         let lead: Vec<Cents> = list(env, "LAB_B_CENTS", "50,51").iter().map(|t| cents("LAB_B_CENTS", t)).collect::<Result<_, _>>()?;
         if lead.is_empty() {
             return Err("LAB_B_CENTS 至少要写一个价".into());

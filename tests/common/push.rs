@@ -25,6 +25,10 @@ pub struct Push {
     pub binance_down: AtomicBool,
     /// 连着，但不再推秒线。
     pub mute: AtomicBool,
+    /// 盘口推送的毛病：1 = 握手完就断；2 = 订阅一律拒绝。
+    pub sick: AtomicUsize,
+    /// 盘口推送握手成功过几次。
+    pub hands: AtomicUsize,
     kick: tokio::sync::Notify,
     pub connects: AtomicUsize,
     /// 推过几份盘口、心跳没人应的次数、没要压缩的连接数。
@@ -131,6 +135,8 @@ impl Push {
             predict_down: false.into(),
             binance_down: false.into(),
             mute: false.into(),
+            sick: 0.into(),
+            hands: 0.into(),
             kick: Default::default(),
             connects: 0.into(),
             sent: 0.into(),
@@ -250,6 +256,10 @@ impl Push {
         }
         let (mut r, mut t) = upgrade(io, &h).await?;
         self.connects.fetch_add(1, Ordering::Relaxed);
+        self.hands.fetch_add(1, Ordering::Relaxed);
+        if self.sick.load(Ordering::Relaxed) == 1 {
+            return None;
+        }
         let (tx, mut asks) = tokio::sync::mpsc::unbounded_channel();
         let reader = tokio::spawn(async move {
             while let Ok(f) = heard(&mut r).await {
@@ -269,6 +279,11 @@ impl Push {
                         Some(m) => {
                             let topic = v["params"][0].as_str()?;
                             let id: u64 = topic.strip_prefix("predictOrderbook/")?.parse().ok()?;
+                            if self.sick.load(Ordering::Relaxed) == 2 {
+                                let error = json!({"code": "internal_server_error", "message": "try again"});
+                                t.text(&json!({"type": "R", "requestId": v["requestId"], "success": false, "error": error}).to_string()).await.ok()?;
+                                continue;
+                            }
                             t.text(&json!({"type": "R", "requestId": v["requestId"], "success": true}).to_string()).await.ok()?;
                             if m == "subscribe" {
                                 self.topics.lock().push(topic.into());

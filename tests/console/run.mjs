@@ -16,7 +16,8 @@ async function check(name, job) { try { await job(); done.push(name); console.lo
 const must = (x, why) => { if (!x) throw new Error(why); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-const browser = await chromium.launch();
+// 系统语言不是 UTF-8 时，浏览器存不下中文文件名
+const browser = await chromium.launch({ env: { ...process.env, LC_ALL: "C.UTF-8" } });
 const watch = p => { p.on("pageerror", e => problems.push("页面报错：" + e.message)); p.on("console", m => m.type() === "error" && !/401|409|400|403|ERR_INTERNET_DISCONNECTED/.test(m.text()) && problems.push("控制台报错：" + m.text())); };
 let ctx = await browser.newContext({ viewport: { width: 1360, height: 900 }, deviceScaleFactor: 2, locale: "zh-CN" });
 let page = await ctx.newPage();
@@ -71,6 +72,19 @@ await check("三组模拟：五个分页都出得来", async () => {
     await page.screenshot({ path: `${shots}/电脑-lab-${tab.split("&")[0]}.png`, fullPage: true });
   }
   must((await text()).includes("B 组：参考价看最近几秒的成交"), "没有设置");
+});
+await check("三组模拟：下载对比文件，再传上来比", async () => {
+  await open("lab?tab=feeds");
+  const [d] = await Promise.all([page.waitForEvent("download"), page.click("text=下载这台的对比文件")]);
+  must(/^lab-演示-[\d-]+\.sqlite3$/.test(d.suggestedFilename()), "文件名：" + d.suggestedFilename());
+  await page.setInputFiles("input[type=file]", await d.path());
+  await page.waitForSelector("text=两边都收到");
+  must(/币安秒线\s+[\d,]+\s+0\.0\s+0\.0\s+0\.0/.test(await text()), "自己和自己比应该都是 0：" + (await text()).slice(-500));
+  await sleep(6000);
+  must((await text()).includes("两边都收到"), "页面自己刷新以后，比较结果没了");
+  await page.screenshot({ path: `${shots}/电脑-lab-对比.png`, fullPage: true });
+  await page.setInputFiles("input[type=file]", { name: "x.sqlite3", mimeType: "application/octet-stream", buffer: Buffer.from("不是账本") });
+  await page.waitForSelector("text=这不是模拟的对比文件");
 });
 await check("三组模拟：换组、换情景、没挂的也列", async () => {
   await open("lab?tab=rounds");

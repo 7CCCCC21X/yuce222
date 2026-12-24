@@ -184,6 +184,21 @@ impl Bench {
                     checked += 1;
                 }
             }
+            // 对面撞上来的量也是：那一刻对面不低于 100¢ − 我们的价的买单一共多少
+            for l in tape["facing"].as_array().unwrap() {
+                let side = if l[0] == "up" { Side::Up } else { Side::Down };
+                let ours = l[1].as_u64().unwrap() as u8;
+                for p in l[2].as_array().unwrap() {
+                    let (at, n) = (p[0].as_i64().unwrap(), p[1].as_str().unwrap().parse::<u128>().unwrap());
+                    assert_eq!(
+                        n,
+                        (100 - ours..=60).map(|c| size(side.other(), c, at)).sum::<u128>(),
+                        "{slug} {} {ours}¢ 对面在 {at}",
+                        l[0]
+                    );
+                    checked += 1;
+                }
+            }
         }
         checked
     }

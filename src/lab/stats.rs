@@ -17,7 +17,8 @@ pub const DAYS: usize = 14;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sum {
     pub start: i64,
-    pub settled: i64,
+    /// 这一场什么时候结束：涨跌从这时起就定了，不再占风险。
+    pub over: i64,
     pub outcome: Outcome,
     pub holding: Holding,
     /// 挂出多少份；没挂过是 0。
@@ -25,13 +26,15 @@ pub struct Sum {
     /// 撤单发出之后才成交的份数、笔数。
     pub late: Shares,
     pub late_fills: u32,
+    /// 其中对面的报价撞上来的份数（公开成交里没有）。
+    pub quoted: Shares,
     pub rebate: f64,
     /// 每次成交之后没配上对的：（时刻, 成本, 份数）。
     pub steps: Vec<(i64, Usd, Shares)>,
 }
 
 impl Sum {
-    pub fn of(start: i64, settled: i64, outcome: Outcome, orders: &[Order], rebate: f64) -> Sum {
+    pub fn of(start: i64, over: i64, outcome: Outcome, orders: &[Order], rebate: f64) -> Sum {
         let mut fills: Vec<_> = orders.iter().flat_map(|o| o.fills.iter().map(move |f| (f.at, o, Shares(f.shares)))).collect();
         fills.sort_by_key(|x| x.0);
         let mut h = Holding::default();
@@ -46,12 +49,13 @@ impl Sum {
         let late = |o: &&Order| o.fills.iter().filter(|f| o.pulled > 0 && f.at > o.pulled).count() as u32;
         Sum {
             start,
-            settled,
+            over,
             outcome,
             holding: h,
             placed: orders.iter().map(|o| Shares(o.shares)).sum(),
             late: orders.iter().map(Order::late).sum(),
             late_fills: orders.iter().map(|o| late(&o)).sum(),
+            quoted: Shares(orders.iter().flat_map(|o| &o.fills).filter(|f| f.quote).map(|f| f.shares).sum()),
             rebate,
             steps,
         }
@@ -112,6 +116,8 @@ pub struct Score {
     /// 撤单发出之后才成交的份数、笔数。
     pub late_shares: String,
     pub late_fills: u32,
+    /// 对面的报价撞上来的份数，已经算在成交里。
+    pub quoted_shares: String,
     pub best_day: Option<Day>,
     /// 去掉最好的一天之后。
     pub without_best: String,
@@ -126,7 +132,7 @@ fn text(u: Usd) -> String {
     decimal_text(u.0)
 }
 
-/// 未配对峰值：每次成交、每场出结果都会变，按时间顺序走一遍，取同时压着的最大值。
+/// 未配对峰值：每次成交、每场结束都会变，按时间顺序走一遍，取同时压着的最大值。
 fn unpaired_peak(rows: &[&Sum]) -> (Usd, Shares) {
     let mut steps: Vec<(i64, i128, i128)> = vec![];
     for d in rows {
@@ -136,9 +142,9 @@ fn unpaired_peak(rows: &[&Sum]) -> (Usd, Shares) {
             steps.push((*at, next.0 - now.0, next.1 - now.1));
             now = next;
         }
-        steps.push((d.settled.max(d.start), -now.0, -now.1));
+        steps.push((d.over, -now.0, -now.1));
     }
-    // 同一刻先减后加：前一场出结果和后一场成交碰在一起时不重复算
+    // 同一刻先减后加：前一场结束和后一场成交碰在一起时不重复算
     steps.sort_by_key(|x| (x.0, x.1));
     let (mut usd, mut shares, mut top) = (0, 0, (0, 0));
     for (_, a, b) in steps {
@@ -154,7 +160,7 @@ pub fn score(list: &[Sum]) -> Score {
     rows.sort_by_key(|d| d.start);
     let mut s = Score { placed: rows.len() as u32, ..Default::default() };
     let (mut cost, mut pnl, mut paired_pnl) = (Usd::ZERO, Usd::ZERO, Usd::ZERO);
-    let (mut out, mut got, mut paired, mut late) = (Shares::ZERO, Shares::ZERO, Shares::ZERO, Shares::ZERO);
+    let (mut out, mut got, mut paired, mut late, mut quoted) = (Shares::ZERO, Shares::ZERO, Shares::ZERO, Shares::ZERO, Shares::ZERO);
     let (mut top, mut fall) = (Usd::ZERO, Usd::ZERO);
     let (mut worst, mut best): (Option<(Usd, i64)>, Option<(Usd, i64)>) = (None, None);
     let mut days: BTreeMap<String, (Usd, u32, u32)> = BTreeMap::new();
@@ -169,6 +175,7 @@ pub fn score(list: &[Sum]) -> Score {
         paired += h.paired();
         paired_pnl += h.paired_pnl();
         late += d.late;
+        quoted += d.quoted;
         s.late_fills += d.late_fills;
         s.rebate += d.rebate;
         if filled {
@@ -200,7 +207,7 @@ pub fn score(list: &[Sum]) -> Score {
     (s.worst, s.best) = (worst.map(|(u, t)| (text(u), t)), best.map(|(u, t)| (text(u), t)));
     (s.drawdown, s.drawdown_rate) = (text(fall), rate(fall.to_f64_lossy(), cost.to_f64_lossy()));
     (s.unpaired_usd, s.unpaired_shares) = (text(usd), shares.to_string());
-    s.late_shares = late.to_string();
+    (s.late_shares, s.quoted_shares) = (late.to_string(), quoted.to_string());
     let best_day = days.iter().max_by_key(|(_, d)| d.0);
     s.without_best = text(pnl - best_day.map_or(Usd::ZERO, |d| d.1 .0));
     let day = |(name, d): (&String, &(Usd, u32, u32))| Day { day: name.clone(), pnl: text(d.0), rounds: d.1, filled: d.2 };
@@ -217,7 +224,14 @@ pub fn score(list: &[Sum]) -> Score {
     s
 }
 
-/// 按方案第 10 页的标准，一句话说这一组现在能不能往下走。`base`：同时点对照的同一情景。
+/// 只留 `like` 里有成交的那些场次。回撤要在同样的场次上比：场次少的一组，回撤占买入的比例天生就大。
+pub fn same_rounds(list: &[Sum], like: &[Sum]) -> Vec<Sum> {
+    let on: std::collections::HashSet<i64> = like.iter().filter(|d| !d.holding.is_empty()).map(|d| d.start).collect();
+    list.iter().filter(|d| on.contains(&d.start)).cloned().collect()
+}
+
+/// 按方案第 10 页的标准，一句话说这一组现在能不能往下走。`base`：同时点对照在同样场次、同一情景下的成绩；
+/// 不用比的组写 None。
 pub fn verdict(s: &Score, base: Option<&Score>, full_days: usize) -> (&'static str, String) {
     let n = |t: &str| Usd::parse(t).unwrap_or_default();
     if s.filled == 0 {
@@ -229,17 +243,17 @@ pub fn verdict(s: &Score, base: Option<&Score>, full_days: usize) -> (&'static s
     } else if s.days.len() > 1 && n(&s.without_best) <= Usd::ZERO {
         why.push("去掉最好的一天就不赚钱了".to_string());
     }
-    if let Some(b) = base.filter(|b| b.filled > 0) {
-        if s.drawdown_rate > b.drawdown_rate {
-            why.push(format!("同样买入额下回撤比同时点对照大（{:.1}% 对 {:.1}%）", s.drawdown_rate, b.drawdown_rate));
-        }
+    let base = base.filter(|b| b.filled > 0);
+    if let Some(b) = base.filter(|b| s.drawdown_rate > b.drawdown_rate) {
+        why.push(format!("同样的场次里，回撤占买入的比例比同时点对照大（{:.1}% 对 {:.1}%）", s.drawdown_rate, b.drawdown_rate));
     }
     if full_days < DAYS {
         let more = if why.is_empty() { String::new() } else { format!("；目前{}", why.join("，")) };
         return ("wait", format!("记满 {full_days} / {DAYS} 天，继续记{more}"));
     }
     if why.is_empty() {
-        ("ok", "记满 14 天，去掉最好的一天仍然赚钱，回撤没有放大。14 天只是初查，可以接着看更长时间".into())
+        let calm = if base.is_some() { "，同样的场次里回撤也不比同时点对照大" } else { "" };
+        ("ok", format!("记满 14 天，去掉最好的一天仍然赚钱{calm}。14 天只是初查，可以接着看更长时间"))
     } else {
         ("stop", format!("{}：继续模拟", why.join("，")))
     }
@@ -310,11 +324,11 @@ mod tests {
             ahead: 0,
             pulled: start - 60_000,
             gone: start - 59_000,
-            fills: if *n > 0 { vec![Fill { at: start - lead * 1000, seen: 0, shares: *n as u128 * ONE }] } else { vec![] },
+            fills: if *n > 0 { vec![Fill { at: start - lead * 1000, seen: 0, shares: *n as u128 * ONE, quote: false }] } else { vec![] },
             left: 0,
         };
         let orders: Vec<Order> = list.iter().map(order).collect();
-        let s = Sum::of(start, start + 360_000, outcome, &orders, 0.01);
+        let s = Sum::of(start, start + 300_000, outcome, &orders, 0.01);
         assert_eq!(Sum::read_steps(&s.steps_text()), Some(s.steps.clone()), "存进账本再读回来一样");
         s
     }
@@ -354,7 +368,7 @@ mod tests {
     #[test]
     fn the_peak_counts_rounds_open_at_the_same_time() {
         use Side::*;
-        // 第二场开场前成交时，第一场还没出结果：两场的仓位同时压着
+        // 第二场开场前成交时，第一场还没结束：两场的仓位同时压着
         let list = [done(T, Outcome::Up, &[(Up, 50, 40, 100)]), done(T + 300_000, Outcome::Up, &[(Down, 40, 40, 100)])];
         let s = score(&list);
         assert_eq!((s.unpaired_usd.as_str(), s.unpaired_shares.as_str()), ("36", "80"));
@@ -377,8 +391,36 @@ mod tests {
         let good: Vec<Sum> = (0..15).map(|i| done(T + i * DAY, Outcome::Up, &[(Up, 48, 40, 100)])).collect();
         let g = score(&good);
         assert_eq!(verdict(&g, None, 15).0, "ok");
-        assert!(matches!(verdict(&s, Some(&g), 20), ("stop", t) if t.contains("回撤比同时点对照大")));
+        assert!(matches!(verdict(&s, Some(&g), 20), ("stop", t) if t.contains("回撤占买入的比例比同时点对照大")));
         assert_eq!(verdict(&score(&[]), None, 20).0, "wait");
+        // 没有拿去比的，不说“回撤没有放大”
+        assert!(!verdict(&g, None, 15).1.contains("回撤") && verdict(&g, Some(&g), 15).1.contains("回撤也不比同时点对照大"));
+    }
+
+    #[test]
+    fn drawdowns_are_compared_on_the_same_rounds() {
+        use Side::*;
+        // 两组每场的盈亏一模一样，只是一组只在五分之一的场次里有成交：不能因为场次少就说它回撤放大
+        let mut d = 7u64;
+        let mut flip = || {
+            d = d.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            if (d >> 33) % 100 < 52 {
+                Outcome::Up
+            } else {
+                Outcome::Down
+            }
+        };
+        let all: Vec<Sum> = (0..2_000).map(|i| done(T + i * 300_000, flip(), &[(Up, 48, 40, 100)])).collect();
+        let few: Vec<Sum> = all.iter().step_by(5).cloned().collect();
+        let (whole, part) = (score(&all), score(&few));
+        assert!(part.drawdown_rate > 1.5 * whole.drawdown_rate, "直接比就会冤枉它：{} 对 {}", part.drawdown_rate, whole.drawdown_rate);
+        let same = score(&same_rounds(&all, &few));
+        assert_eq!((same.filled, same.drawdown_rate), (part.filled, part.drawdown_rate));
+        assert!(!verdict(&part, Some(&same), 20).1.contains("比同时点对照大（"));
+        // 没成交的场次不算进来
+        let mut idle = few.clone();
+        idle.push(done(T + 300_000, Outcome::Up, &[(Up, 48, 0, 0)]));
+        assert_eq!(same_rounds(&all, &idle).len(), few.len());
     }
 
     #[test]

@@ -74,6 +74,15 @@ fn meminfo(key: &str) -> f64 {
         / 1024.0
 }
 
+/// 要在 `dir` 那块盘上再写这么多字节：写完还得给实盘账本留 1 GB。
+pub fn room_for(dir: &std::path::Path, bytes: u64) -> Result<(), String> {
+    let free = disk(dir).map_or(f64::MAX, |d| d.0);
+    if free < 1.0 + bytes as f64 / 1e9 {
+        return Err(format!("磁盘只剩 {free:.1} GB，放不下"));
+    }
+    Ok(())
+}
+
 /// （剩余 GB, 已用百分比）。
 pub fn disk(path: &std::path::Path) -> Option<(f64, f64)> {
     use std::os::unix::ffi::OsStrExt;

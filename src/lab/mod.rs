@@ -50,7 +50,8 @@ const DISK_LEAST: f64 = 1.0;
 const CLOCK_OFF_MS: i64 = 2_000;
 /// 系统时间跳过之后，这段时间里不新增。
 const CLOCK_CALM_MS: i64 = 600_000;
-const BACKUPS: usize = 3;
+/// 和实盘账本在同一块盘上：只留一份。
+const BACKUPS: usize = 1;
 
 /// 放在引擎里的把手：控制台、Telegram 从这里看。
 #[derive(Default)]
@@ -247,9 +248,8 @@ impl Session {
         }
         self.links.save(now, &self.db);
         let mut st = self.st.lock();
-        for r in st.rounds.values_mut().filter(|r| r.dirty && !r.done && (all || r.start - now <= NEAR_S * 1000 + 60_000)) {
-            self.db.keep(r);
-            r.dirty = false;
+        for r in st.rounds.values_mut().filter(|r| r.dirty && (all || r.start - now <= NEAR_S * 1000 + 60_000)) {
+            r.dirty = !self.db.keep(r);
         }
     }
 }
@@ -281,6 +281,8 @@ async fn chores(s: Arc<Session>) {
 async fn back_up(s: &Session, now: i64) {
     let (path, dir) = (s.db.path().to_path_buf(), s.eng.live().config.backup_dir.clone());
     let work = move || {
+        // 旧的那份等新的写好才删，要多留一份的地方；不够就不备份
+        crate::web::system::room_for(&path, std::fs::metadata(&path).map_or(0, |m| m.len()))?;
         let stem = backup::stem_of(&path);
         backup::backup_of(&backup::open(&path)?, &dir, &stem, now, "", "runs")?;
         backup::prune(&dir, &stem, BACKUPS);

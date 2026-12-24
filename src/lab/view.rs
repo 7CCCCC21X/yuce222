@@ -7,11 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hdrhistogram::Histogram;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use super::links::{self, Feed};
-use super::stats::{score, verdict, Guess, Hits, Score, Sum, DAYS};
+use super::stats::{same_rounds, score, verdict, Guess, Hits, Sum, DAYS};
 use super::world::{cents_of, Group, Holding, Order, Scene, NEAR_S};
 use super::Session;
 use crate::engine::Engine;
@@ -51,22 +51,24 @@ fn say(e: rusqlite::Error) -> String {
     format!("模拟账本没读出来：{e}")
 }
 
-fn sums(c: &Connection, run: i64, g: Group, s: Scene) -> rusqlite::Result<Vec<Sum>> {
+fn sums(c: &Connection, run: i64, cycle: i64, g: Group, s: Scene) -> rusqlite::Result<Vec<Sum>> {
     let mut q = c.prepare_cached(
-        "SELECT start, settled, result, up, down, up_cost, down_cost, placed, late, late_fills, steps, rebate FROM stakes
+        "SELECT start, result, up, down, up_cost, down_cost, placed, late, late_fills, quoted, steps, rebate FROM stakes
          WHERE run=?1 AND grp=?2 AND scene=?3 AND result IS NOT NULL AND placed <> '0' ORDER BY start",
     )?;
     let rows = q.query_map(rusqlite::params![run, g.key(), s.key()], |r| {
         let text = |i: usize| r.get::<_, String>(i);
         let (shares, usd) = (|t: String| Shares::parse(&t).unwrap_or_default(), |t: String| Usd::parse(&t).unwrap_or_default());
+        let start: i64 = r.get(0)?;
         Ok(Sum {
-            start: r.get(0)?,
-            settled: r.get(1)?,
-            outcome: Outcome::parse(&text(2)?).unwrap_or(Outcome::Split),
-            holding: Holding { shares: [shares(text(3)?), shares(text(4)?)], cost: [usd(text(5)?), usd(text(6)?)] },
-            placed: shares(text(7)?),
-            late: shares(text(8)?),
-            late_fills: r.get(9)?,
+            start,
+            over: start + cycle,
+            outcome: Outcome::parse(&text(1)?).unwrap_or(Outcome::Split),
+            holding: Holding { shares: [shares(text(2)?), shares(text(3)?)], cost: [usd(text(4)?), usd(text(5)?)] },
+            placed: shares(text(6)?),
+            late: shares(text(7)?),
+            late_fills: r.get(8)?,
+            quoted: shares(text(9)?),
             steps: Sum::read_steps(&text(10)?).unwrap_or_default(),
             rebate: r.get(11)?,
         })
@@ -120,13 +122,13 @@ fn feeds(c: &Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
     let today = beijing_day(now);
     let mut out = vec![];
     for f in Feed::ALL {
-        let (mut day, mut all, mut early) = (new_hist(), new_hist(), 0);
+        let (mut day, mut all, mut odd) = (new_hist(), new_hist(), (0, 0));
         let mut q = c.prepare_cached("SELECT day, hist FROM delays WHERE kind=?1 ORDER BY day DESC LIMIT 14")?;
         for row in q.query_map([f.key()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (d, text) = row?;
             let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
             if d == today {
-                early = links::unpack(&v, &mut day);
+                odd = links::unpack(&v, &mut day);
             }
             links::unpack(&v, &mut all);
         }
@@ -135,7 +137,7 @@ fn feeds(c: &Connection, now: i64) -> rusqlite::Result<Vec<Value>> {
             rusqlite::params![f.key(), now - DAY_MS],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        out.push(json!({"key": f.key(), "name": f.name(), "hint": f.hint(), "today": links::summary(&day), "all": links::summary(&all), "early": early,
+        out.push(json!({"key": f.key(), "name": f.name(), "hint": f.hint(), "today": links::summary(&day), "all": links::summary(&all), "early": odd.0, "rough": odd.1,
                         "drops": drops.0, "down_ms": drops.1, "down_max_ms": drops.2}));
     }
     Ok(out)
@@ -171,15 +173,19 @@ fn history(path: &Path, run: i64, now: i64) -> Result<Value, String> {
         }
         let full = days.values().filter(|d| d.1 as f64 >= FULL_DAY * whole as f64).count();
         let mut groups = vec![];
-        let mut twin: [Option<Score>; 2] = [None, None];
+        let mut twin: [Vec<Sum>; 2] = Default::default();
         for g in [Group::Twin, Group::A, Group::B, Group::C] {
             let mut one = json!({"key": g.key(), "name": group_name(g), "skips": skips(&c, run, g)?});
             for (i, s) in Scene::ALL.into_iter().enumerate() {
-                let sc = score(&sums(&c, run, g, s)?);
-                let (level, words) = verdict(&sc, if matches!(g, Group::B | Group::C) { twin[i].as_ref() } else { None }, full);
-                one[s.key()] = json!({"score": sc, "level": level, "verdict": words});
+                let list = sums(&c, run, cycle, g, s)?;
+                let sc = score(&list);
+                // B、C 和同时点对照比回撤，只比自己有成交的那些场次
+                let base = matches!(g, Group::B | Group::C).then(|| score(&same_rounds(&twin[i], &list)));
+                let (level, words) = verdict(&sc, base.as_ref(), full);
+                one[s.key()] = json!({"score": sc, "level": level, "verdict": words,
+                    "base": base.map(|b| json!({"filled": b.filled, "pnl": b.pnl, "drawdown": b.drawdown, "drawdown_rate": b.drawdown_rate}))});
                 if g == Group::Twin {
-                    twin[i] = Some(sc);
+                    twin[i] = list;
                 }
             }
             groups.push(one);
@@ -208,7 +214,7 @@ fn cached(eng: &Engine, path: &Path, run: i64) -> Result<Arc<Value>, String> {
 fn order_json(o: &Order) -> Value {
     json!({"lead": o.lead, "side": o.side.word(), "price": o.price, "shares": Shares(o.shares).to_string(), "filled": o.filled().to_string(), "late": o.late().to_string(),
            "sent": o.sent, "live": o.live, "ahead": Shares(o.ahead).to_string(), "left": Shares(o.left).to_string(), "pulled": o.pulled, "gone": o.gone,
-           "fills": o.fills.iter().map(|f| json!([f.at, f.seen, Shares(f.shares).to_string()])).collect::<Vec<_>>()})
+           "fills": o.fills.iter().map(|f| json!([f.at, f.seen, Shares(f.shares).to_string(), f.quote])).collect::<Vec<_>>()})
 }
 
 /// 正在跑的那份现在的样子。
@@ -248,7 +254,11 @@ fn live(s: &Session) -> Value {
 pub fn page(eng: &Engine, run: i64) -> Value {
     let c = &eng.live().config;
     let session = eng.lab.session();
+    let p = &c.preopen;
+    let card = c.lab.rules.card;
     let mut out = json!({
+        // 真实的单也挂在这个市场上：排在模拟单前面，模拟的成交会偏少
+        "crowded": !c.dry_run && p.enabled && p.markets.contains(card), "market": card.get().own_name(),
         "on": c.lab.on, "error": c.lab_error, "why": eng.lab.why(), "running": session.is_some(), "testnet": c.identity.chain_id == 97,
         "node": c.lab.node, "db": c.lab.db.display().to_string(), "live": session.as_deref().map(live), "rules": c.lab.rules.to_json(),
     });
@@ -348,6 +358,8 @@ pub fn text(eng: Option<&Engine>, path: &Path, now: i64) -> String {
 pub fn export(path: &Path, dir: &Path) -> Result<Vec<String>, String> {
     let c = open_read(path)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("建不了目录 {}：{e}", dir.display()))?;
+    let whole = dir.join("lab.sqlite3");
+    apart(path, &whole)?;
     let mut done = vec![];
     let mut write = |name: &str, head: &str, rows: Vec<Vec<String>>| -> Result<(), String> {
         let cell = |t: &String| if t.contains([',', '"', '\n']) { format!("\"{}\"", t.replace('"', "\"\"")) } else { t.clone() };
@@ -377,7 +389,7 @@ pub fn export(path: &Path, dir: &Path) -> Result<Vec<String>, String> {
         let rows = q.query_map([], |r| (0..n).map(|i| cell(r, i)).collect());
         rows.and_then(Iterator::collect).map_err(say)
     };
-    let results = "run,grp,scene,start,result,up,down,up_cost,down_cost,pnl,placed,late,late_fills,rebate,note";
+    let results = "run,grp,scene,start,result,up,down,up_cost,down_cost,pnl,placed,late,late_fills,quoted,rebate,note";
     write("results.csv", results, table(&format!("SELECT {results} FROM stakes ORDER BY run, grp, scene, start"))?)?;
     let (mut orders, mut fills) = (vec![], vec![]);
     for row in table("SELECT run, grp, scene, start, orders FROM stakes WHERE placed <> '0' ORDER BY run, grp, scene, start")? {
@@ -397,15 +409,16 @@ pub fn export(path: &Path, dir: &Path) -> Result<Vec<String>, String> {
                 o.filled().to_string(),
             ];
             orders.push(key.iter().cloned().chain(text).collect());
-            fills.extend(
-                o.fills
-                    .iter()
-                    .map(|f| key.iter().cloned().chain([f.at.to_string(), f.seen.to_string(), Shares(f.shares).to_string()]).collect()),
-            );
+            fills.extend(o.fills.iter().map(|f| {
+                key.iter()
+                    .cloned()
+                    .chain([f.at.to_string(), f.seen.to_string(), Shares(f.shares).to_string(), f.quote.to_string()])
+                    .collect()
+            }));
         }
     }
     write("orders.csv", "run,grp,scene,start,n,lead,side,price,shares,sent,live,ahead,pulled,gone,filled", orders)?;
-    write("fills.csv", "run,grp,scene,start,n,at,seen,shares", fills)?;
+    write("fills.csv", "run,grp,scene,start,n,at,seen,shares,quote", fills)?;
     let mut signals = vec![];
     for row in table("SELECT run, start, marks FROM rounds ORDER BY run, start")? {
         let marks: Vec<Value> = serde_json::from_str(&row[2]).unwrap_or_default();
@@ -445,82 +458,173 @@ pub fn export(path: &Path, dir: &Path) -> Result<Vec<String>, String> {
         }
     }
     write("signals.csv", "run,start,point,at,d_bp,ema15,ema450,close,move300_bp,second,q_up,q_down,b_act,b_side,b_cents,b_why,c_act,c_side,c_cents,c_why,traded_up,traded_down", signals)?;
-    write("rounds.csv", "run,start,slug,market,protocol,fee_bps,published,found,result,settled,missed,firsts,guess", table("SELECT run,start,slug,market,protocol,fee_bps,published,found,result,settled,missed,firsts,guess FROM rounds ORDER BY run, start")?)?;
+    write("rounds.csv", "run,start,slug,market,protocol,fee_bps,fee_exp,published,found,result,settled,missed,firsts,guess", table("SELECT run,start,slug,market,protocol,fee_bps,fee_exp,published,found,result,settled,missed,firsts,guess FROM rounds ORDER BY run, start")?)?;
     write("links.csv", "at,kind,ms,why", table("SELECT at,kind,ms,why FROM links ORDER BY at")?)?;
-    // 连原始数据的完整副本：两地对比、Python 复盘用
-    let copy = dir.join("lab.sqlite3");
-    let _ = std::fs::remove_file(&copy);
-    c.execute("VACUUM INTO ?1", [copy.display().to_string()]).map_err(say)?;
-    done.push(format!("{}（完整副本）", copy.display()));
+    copy(path, &whole, true)?;
+    done.push(format!("{}（完整副本）", whole.display()));
     Ok(done)
 }
 
-/// 东京、新加坡各跑一份：同一条消息谁先收到、差多少。`a`、`b` 是两台机器的模拟账本。
-pub fn compare(a: &Path, b: &Path) -> Result<String, String> {
+/// `to` 不能就是账本自己：先删旧副本那一步会把正在用的账本删掉。
+fn apart(from: &Path, to: &Path) -> Result<(), String> {
+    let whole = |p: &Path| p.canonicalize().ok();
+    if whole(to).is_some_and(|t| Some(t) == whole(from)) {
+        return Err(format!("{} 就是正在用的模拟账本：换一个目录", to.display()));
+    }
+    Ok(())
+}
+
+/// 把模拟账本拷一份到 `to`。`all`：连原始数据的完整副本，给 Python 复盘；否则只要两地对比用得上的几张表，小得多。
+/// 先写临时文件，写好了才换上。
+pub fn copy(from: &Path, to: &Path, all: bool) -> Result<(), String> {
+    apart(from, to)?;
+    let mut name = to.as_os_str().to_owned();
+    name.push(".part");
+    let part = std::path::PathBuf::from(name);
+    let _ = std::fs::remove_file(&part);
+    let done = if all {
+        open_read(from)?.execute("VACUUM INTO ?1", [part.display().to_string()]).map(drop)
+    } else {
+        Connection::open(&part).and_then(|c| {
+            c.busy_timeout(std::time::Duration::from_secs(5))?;
+            c.execute("ATTACH DATABASE ?1 AS src", [from.display().to_string()])?;
+            c.execute_batch(
+                "PRAGMA main.synchronous=OFF; BEGIN;
+                 CREATE TABLE runs AS SELECT id, started, ended, node FROM src.runs;
+                 CREATE TABLE delays AS SELECT * FROM src.delays;
+                 CREATE TABLE links AS SELECT * FROM src.links;
+                 CREATE TABLE arrivals AS SELECT * FROM src.arrivals;
+                 CREATE INDEX arrivals_server ON arrivals (server);
+                 COMMIT; DETACH src;",
+            )
+        })
+    };
+    let put = done.map_err(say).and_then(|_| std::fs::rename(&part, to).map_err(|e| format!("副本改名失败：{e}")));
+    if put.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    put
+}
+
+/// 东京、新加坡各跑一份：同一条消息谁先收到、差多少。`a`、`b` 是两台机器的模拟账本，或者各自下载的对比文件。
+pub fn compare(a: &Path, b: &Path) -> Result<Value, String> {
     let c = open_read(a)?;
     if !b.exists() {
         return Err(format!("没有这个文件：{}", b.display()));
     }
-    c.execute("ATTACH DATABASE ?1 AS other", [b.display().to_string()]).map_err(say)?;
-    let node = |db: &str, or: &str| {
-        let name: String =
-            c.query_row(&format!("SELECT node FROM {db}.runs ORDER BY id DESC LIMIT 1"), [], |r| r.get(0)).unwrap_or_default();
-        if name.is_empty() {
-            or.to_string()
-        } else {
-            name
-        }
+    let odd = |_| "这不是模拟的对比文件".to_string();
+    // 另一台的文件是传过来的：里面写了什么都不能让它跑起来
+    c.execute_batch("PRAGMA trusted_schema=OFF").map_err(say)?;
+    c.execute("ATTACH DATABASE ?1 AS other", [b.display().to_string()]).map_err(odd)?;
+    let node = |db: &str, or: &str| -> Result<String, String> {
+        let sql = format!("SELECT node FROM {db}.runs ORDER BY id DESC LIMIT 1");
+        let name: Option<String> = c.query_row(&sql, [], |r| r.get(0)).optional().map_err(odd)?;
+        Ok(name.filter(|n| !n.is_empty()).unwrap_or_else(|| or.to_string()))
     };
-    let (first, second) = (node("main", "第一台"), node("other", "第二台"));
-    let mut out =
-        vec![format!("{first} 和 {second}：同一条消息收到的时刻差（{first} 减 {second}，负数 = {first} 先收到）。两台机器的时间要先对准")];
+    let (first, second) = (node("main", "第一台")?, node("other", "第二台")?);
+    let mut pairs = vec![];
     for f in [Feed::Price, Feed::Book] {
         let mut q = c
             .prepare("SELECT x.seen - y.seen FROM main.arrivals x JOIN other.arrivals y ON x.kind=y.kind AND x.id=y.id AND x.server=y.server WHERE x.kind=?1")
-            .map_err(say)?;
-        let mut list: Vec<i64> = q.query_map([f.key()], |r| r.get(0)).and_then(Iterator::collect).map_err(say)?;
-        if list.is_empty() {
-            out.push(format!("{}：没有两边都收到的消息", f.name()));
-            continue;
-        }
+            .map_err(odd)?;
+        let mut list: Vec<i64> = q.query_map([f.key()], |r| r.get(0)).and_then(Iterator::collect).map_err(odd)?;
         list.sort_unstable();
-        let at = |p: f64| list[((list.len() as f64 * p).ceil() as usize).clamp(1, list.len()) - 1] as f64 / 1000.0;
-        let lead = list.iter().filter(|x| **x < 0).count() as f64 / list.len() as f64 * 100.0;
-        out.push(format!(
-            "{}：{} 条，P50 {:+.1} 毫秒，P95 {:+.1}，P99 {:+.1}，{first} 先到的占 {lead:.1}%",
-            f.name(),
-            list.len(),
-            at(0.5),
-            at(0.95),
-            at(0.99)
-        ));
+        let at = |p: f64| match list.len() {
+            0 => 0.0,
+            n => list[((n as f64 * p).ceil() as usize).clamp(1, n) - 1] as f64 / 1000.0,
+        };
+        let ahead = list.iter().filter(|x| **x < 0).count() as f64 / list.len().max(1) as f64;
+        pairs.push(json!({"name": f.name(), "count": list.len(), "p50": at(0.5), "p95": at(0.95), "p99": at(0.99), "ahead": ahead}));
     }
+    let mut sides = vec![];
     for (db, name) in [("main", &first), ("other", &second)] {
         for f in Feed::ALL {
             let mut h = new_hist();
-            let mut q = c.prepare(&format!("SELECT hist FROM {db}.delays WHERE kind=?1")).map_err(say)?;
-            for t in q.query_map([f.key()], |r| r.get::<_, String>(0)).map_err(say)?.flatten() {
+            let mut q = c.prepare(&format!("SELECT hist FROM {db}.delays WHERE kind=?1")).map_err(odd)?;
+            for t in q.query_map([f.key()], |r| r.get::<_, String>(0)).map_err(odd)?.flatten() {
                 if let Ok(v) = serde_json::from_str(&t) {
                     links::unpack(&v, &mut h);
                 }
             }
-            let (n, ms): (i64, i64) = c
-                .query_row(&format!("SELECT COUNT(*), COALESCE(SUM(ms),0) FROM {db}.links WHERE kind=?1"), [f.key()], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .map_err(say)?;
-            let s = links::summary(&h);
-            let v = |k: &str| s[k].as_f64().unwrap_or(0.0);
-            out.push(format!(
-                "{name} {}：{} 条，P50 {:.1} 毫秒，P95 {:.1}，P99 {:.1}；断线 {n} 次，共 {:.0} 秒",
-                f.name(),
-                h.len(),
-                v("p50"),
-                v("p95"),
-                v("p99"),
-                ms as f64 / 1000.0
-            ));
+            let sql = format!("SELECT COUNT(*), COALESCE(SUM(ms),0) FROM {db}.links WHERE kind=?1");
+            let (drops, down): (i64, i64) = c.query_row(&sql, [f.key()], |r| Ok((r.get(0)?, r.get(1)?))).map_err(odd)?;
+            let mut row = links::summary(&h);
+            (row["node"], row["name"], row["drops"], row["down_ms"]) = (json!(name), json!(f.name()), json!(drops), json!(down));
+            sides.push(row);
         }
     }
-    Ok(out.join("\n"))
+    Ok(json!({"first": first, "second": second, "pairs": pairs, "sides": sides}))
+}
+
+/// 同上，写成一段文字。
+pub fn compare_text(v: &Value) -> String {
+    let (first, second) = (v["first"].as_str().unwrap_or(""), v["second"].as_str().unwrap_or(""));
+    let mut out =
+        vec![format!("{first} 和 {second}：同一条消息收到的时刻差（{first} 减 {second}，负数 = {first} 先收到）。两台机器的时间要先对准")];
+    let num = |x: &Value, k: &str| x[k].as_f64().unwrap_or(0.0);
+    for x in v["pairs"].as_array().into_iter().flatten() {
+        let name = x["name"].as_str().unwrap_or("");
+        out.push(match x["count"].as_u64() {
+            Some(0) | None => format!("{name}：没有两边都收到的消息"),
+            Some(n) => format!(
+                "{name}：{n} 条，P50 {:+.1} 毫秒，P95 {:+.1}，P99 {:+.1}，{first} 先到的占 {:.1}%",
+                num(x, "p50"),
+                num(x, "p95"),
+                num(x, "p99"),
+                num(x, "ahead") * 100.0
+            ),
+        });
+    }
+    for x in v["sides"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "{} {}：{} 条，P50 {:.1} 毫秒，P95 {:.1}，P99 {:.1}；断线 {} 次，共 {:.0} 秒",
+            x["node"].as_str().unwrap_or(""),
+            x["name"].as_str().unwrap_or(""),
+            x["count"],
+            num(x, "p50"),
+            num(x, "p95"),
+            num(x, "p99"),
+            x["drops"],
+            num(x, "down_ms") / 1000.0
+        ));
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lab::db::LabDb;
+
+    #[test]
+    fn copies_never_touch_the_book_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lab.sqlite3");
+        let (db, _) = LabDb::open(&path, &json!({"market": "BTC-5M"}), "东京", 1_798_030_800_000, "2026-12-23", 10).unwrap();
+        db.arrivals(vec![("price", 1, 2, 3)]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(db.flush()).unwrap();
+        let rows = |p: &Path| open_read(p).unwrap().query_row("SELECT COUNT(*) FROM arrivals", [], |r| r.get::<_, i64>(0)).unwrap();
+        // 导出到账本自己的目录、换个写法、用链接绕过去：都拒绝，账本还在
+        let link = dir.path().join("另一个名字");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        for own in [dir.path().to_path_buf(), dir.path().join("./x/.."), link] {
+            std::fs::create_dir_all(dir.path().join("x")).unwrap();
+            let why = export(&path, &own).unwrap_err();
+            assert!(why.contains("就是正在用的模拟账本"), "{why}");
+        }
+        assert!(copy(&path, &path, true).is_err() && copy(&path, &path, false).is_err());
+        assert_eq!(rows(&path), 1);
+        // 别的目录：能导出、能再导出一次盖上去，不留半份
+        let out = dir.path().join("导出");
+        for _ in 0..2 {
+            assert_eq!(export(&path, &out).unwrap().len(), 7);
+        }
+        assert_eq!(rows(&out.join("lab.sqlite3")), 1);
+        let small = out.join("小的.sqlite3");
+        copy(&path, &small, false).unwrap();
+        assert_eq!(rows(&small), 1);
+        assert!(!std::fs::read_dir(&out).unwrap().any(|f| f.unwrap().file_name().to_string_lossy().ends_with(".part")));
+        db.close();
+    }
 }

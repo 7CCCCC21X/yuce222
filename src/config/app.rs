@@ -250,6 +250,12 @@ fn card_lines(env: &Env) -> Result<Vec<Option<Usd>>, String> {
         .collect()
 }
 
+/// 两种写法是不是指同一个文件（`data/x` 和 `./data/x`）。文件不用已经存在。
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let whole = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    whole(a) == whole(b)
+}
+
 impl Config {
     pub fn from_env(env: &Env) -> Result<Config, String> {
         // 只有明确写了 false 才算关；写错字按“模拟”，不会误开真实交易
@@ -337,11 +343,12 @@ impl Config {
         }
         let data = PathBuf::from(get(env, "DATA_DIR", "./data"));
         // 模拟运行永远用单独的账本，绝不写进真实账本
-        let (db_name, db_file) = if dry_run { ("PREOPEN_DRY_DB", "preopen.dry.sqlite3") } else { ("PREOPEN_DB", "preopen.sqlite3") };
-        let db = match get(env, db_name, "") {
-            "" => data.join(db_file),
-            path => PathBuf::from(path),
-        };
+        let books =
+            [("PREOPEN_DRY_DB", "preopen.dry.sqlite3"), ("PREOPEN_DB", "preopen.sqlite3")].map(|(name, file)| match get(env, name, "") {
+                "" => data.join(file),
+                path => PathBuf::from(path),
+            });
+        let db = books[usize::from(!dry_run)].clone();
         let db_sync = match lower(env, "DB_SYNC", "full").as_str() {
             "full" => DbSync::Full,
             "normal" => DbSync::Normal,
@@ -353,7 +360,7 @@ impl Config {
         };
         // 模拟的参数填错了只是不跑模拟，不能连累实盘进安全模式
         let (lab, lab_error) = match LabSettings::from_env(env, &data, chain_id == 97) {
-            Ok(l) if l.db == db => (l, "LAB_DB 不能和实盘账本是同一个文件".into()),
+            Ok(l) if books.iter().any(|b| same_file(b, &l.db)) => (l, "LAB_DB 不能和预挂的账本是同一个文件".into()),
             Ok(l) => (l, String::new()),
             Err(e) => (LabSettings::from_env(&Env::new(), &data, chain_id == 97).expect("默认的模拟参数"), e),
         };
@@ -570,7 +577,13 @@ mod tests {
 
     #[test]
     fn a_wrong_simulation_setting_never_stops_real_trading() {
-        for (k, v) in [("LAB_SHARES", "x"), ("LAB_MARKET", "DOGE"), ("LAB_DB", "./data/preopen.dry.sqlite3")] {
+        for (k, v) in [
+            ("LAB_SHARES", "x"),
+            ("LAB_MARKET", "DOGE"),
+            ("LAB_MARKET", "ETH-5M"),
+            ("LAB_DB", "./data/preopen.dry.sqlite3"),
+            ("LAB_DB", "data/preopen.sqlite3"),
+        ] {
             let c = Config::load(&env(&[(k, v), ("LAB", "on")]));
             assert!(c.safe.is_empty() && c.lab_error.contains(k), "{k}：{} / {}", c.safe, c.lab_error);
         }

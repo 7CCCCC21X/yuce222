@@ -304,7 +304,7 @@ pub fn lab_export(env: &Env, dir: &Path) -> Done {
 }
 
 pub fn lab_compare(a: &Path, b: &Path) -> Done {
-    println!("{}", crate::lab::view::compare(a, b)?);
+    println!("{}", crate::lab::view::compare_text(&crate::lab::view::compare(a, b)?));
     Ok(())
 }
 

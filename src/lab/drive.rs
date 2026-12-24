@@ -2,9 +2,11 @@
 //!
 //! 挂单、撤单都用一次真实的读请求代替：同样的来回时间，同样会超时、断线。回应到了才算挂上、撤掉。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use futures_util::stream::FuturesUnordered;
+use futures_util::StreamExt;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::links::Feed;
@@ -55,7 +57,7 @@ impl Session {
         r.tokens = [up.token.to_string(), down.token.to_string()];
         r.sets = [up.index_set, down.index_set];
         r.yes_up = up.index_set == 1;
-        r.fee_bps = l.fee_bps.unwrap_or(0);
+        (r.fee_bps, r.fee_exp) = (l.fee_bps.unwrap_or(0), l.fee_exp);
         (r.published, r.found) = (l.published_ms, now);
         self.st.lock().rounds.insert(l.start, r);
         Ok(true)
@@ -126,10 +128,9 @@ impl Session {
                 }
                 let prices = st.rules.prices();
                 if let Some(r) = st.rounds.get_mut(start) {
-                    r.tape.show(book, &prices);
+                    r.show(book, &prices);
                     // 马上存：排在哪里是这一刻定的，丢了就只能重新排
-                    self.db.keep(r);
-                    r.dirty = false;
+                    r.dirty = !self.db.keep(r);
                 }
             }
             tried.retain(|start, _| st.rounds.contains_key(start));
@@ -218,7 +219,7 @@ pub async fn snapshots(s: Arc<Session>) {
             for (start, id) in part {
                 let Some(r) = st.rounds.get_mut(start) else { continue };
                 if let Some(b) = books.iter().find(|b| b.0 == *id).and_then(|b| Book::parse(&b.1, r.yes_up, now)) {
-                    r.dirty |= r.tape.show(b, &prices);
+                    r.show(b, &prices);
                 }
             }
         }
@@ -236,8 +237,7 @@ impl Session {
     /// 刚做过决定：马上存，崩溃了也不会忘。
     fn keep(&self, start: i64) {
         if let Some(r) = self.st.lock().rounds.get_mut(&start).filter(|r| r.dirty && !r.done) {
-            self.db.keep(r);
-            r.dirty = false;
+            r.dirty = !self.db.keep(r);
         }
     }
 
@@ -245,14 +245,25 @@ impl Session {
         self.st.lock().rounds.get(&start).is_some_and(|r| !r.done)
     }
 
+    /// 三个检查时点要用的成交，最早从什么时候的开始。
+    fn near_from(&self, start: i64) -> i64 {
+        start - (NEAR_S + self.set.rules.quote_s + 10) * 1000
+    }
+    /// 这一场要用到的成交，最早从什么时候的开始：再早的既影响不了模拟单，也用不上。
+    fn first_needed(&self, r: &Round) -> i64 {
+        let first = r.stakes.iter().flat_map(|s| &s.orders).map(|o| o.live).min().unwrap_or(i64::MAX);
+        first.min(self.near_from(r.start)) - OVERLAP_MS
+    }
+
     /// 读这一场新的公开成交，重算每张模拟单成交了多少。
     async fn read(&self, start: i64, class: Class) -> Result<(), Miss> {
         let (id, v2, tokens, after, first) = {
             let st = self.st.lock();
             let Some(r) = st.rounds.get(&start) else { return Err(Miss::Missing) };
-            let from = start - (NEAR_S + self.set.rules.quote_s + 10) * 1000;
             let newest = r.tape.newest();
-            (r.market.clone(), r.v2, r.tokens.clone(), if newest > 0 { (newest - OVERLAP_MS).max(from) } else { from }, r.read_at == 0)
+            // 头一次从最早那张模拟单挂上时读起：A 组提前一天就挂着了，之前的成交也要算上
+            let after = if r.read_at == 0 { self.first_needed(r) } else { (newest - OVERLAP_MS).max(self.near_from(start)) };
+            (r.market.clone(), r.v2, r.tokens.clone(), after, r.read_at == 0)
         };
         let asked = self.now();
         let list = self.reader.matches(&id, v2, &tokens, after, None, class).await?;
@@ -260,9 +271,12 @@ impl Session {
         let Some(r) = st.rounds.get_mut(&start) else { return Err(Miss::Missing) };
         if !first {
             // 头一次读到的是以前的，不算延迟
-            let known: std::collections::HashSet<&str> = r.tape.trades.iter().map(|t| t.id.as_str()).collect();
+            let known: HashSet<&str> = r.tape.trades.iter().map(|t| t.id.as_str()).collect();
             for t in list.iter().filter(|t| !known.contains(t.id.as_str())) {
                 self.links.delay(Feed::Trade, (t.seen - t.at) * 1000);
+                if t.at == t.done {
+                    self.links.rough(Feed::Trade);
+                }
             }
         }
         r.dirty |= r.tape.add(list) > 0;
@@ -330,7 +344,7 @@ impl Session {
                 }
                 let prices = st.rules.prices();
                 if let Some(r) = st.rounds.get_mut(&start) {
-                    r.tape.show(book, &prices);
+                    r.show(book, &prices);
                 }
             }
             Err(e) => {
@@ -351,25 +365,33 @@ impl Session {
         }
     }
 
-    /// 撤单：发出后等回应；没有回应每 2 秒再来，直到签名到期。
+    /// 撤单：发出后等回应，没确认每 2 秒再发一次，直到签名到期。先发的不丢，哪一次先回来都算。
     async fn pull(&self, start: i64, groups: &[Group]) {
         let end = start - EXPIRE_S * 1000;
+        let mut tries = FuturesUnordered::new();
         loop {
             let now = self.now();
-            let any = now < end && self.st.lock().rounds.get_mut(&start).is_some_and(|r| r.pull(groups, now));
-            if !any {
+            if now >= end || !self.st.lock().rounds.get_mut(&start).is_some_and(|r| r.pull(groups, now)) {
                 return;
             }
-            if self.read_or_note(start, Class::Normal).await {
-                let now = self.now();
-                if let Some(r) = self.st.lock().rounds.get_mut(&start) {
-                    r.confirm(groups, now);
-                    r.replay();
+            tries.push(self.read_or_note(start, Class::Normal));
+            let again = self.clock.sleep_until_ms((now + AGAIN_MS).min(end));
+            tokio::pin!(again);
+            loop {
+                tokio::select! {
+                    Some(answered) = tries.next() => {
+                        if answered {
+                            let now = self.now();
+                            if let Some(r) = self.st.lock().rounds.get_mut(&start) {
+                                r.confirm(groups, now);
+                                r.replay();
+                            }
+                            return self.keep(start);
+                        }
+                    }
+                    _ = &mut again => break,
                 }
-                self.keep(start);
-                return;
             }
-            self.clock.sleep_until_ms(now + AGAIN_MS).await;
         }
     }
 
@@ -410,47 +432,47 @@ impl Session {
         }
     }
 
-    /// 收尾：把开场前的成交从头到尾读全，重算一遍作数。
+    /// 把开场前的成交从头到尾读全，重算一遍作数。这一场已经不在了时返回假。
+    async fn read_all(&self, start: i64) -> Result<bool, Miss> {
+        let Some((id, v2, tokens, from)) =
+            self.st.lock().rounds.get(&start).map(|r| (r.market.clone(), r.v2, r.tokens.clone(), self.first_needed(r)))
+        else {
+            return Ok(false);
+        };
+        let asked = self.now();
+        let list = self.reader.matches(&id, v2, &tokens, from, Some(start + FINISH_MS), Class::Low).await?;
+        let mut st = self.st.lock();
+        let Some(r) = st.rounds.get_mut(&start) else { return Ok(false) };
+        if !r.done {
+            // 盯着的时候就该读到、却没有的：当时的决定可能用了不全的数据
+            let known: HashSet<&str> = r.tape.trades.iter().map(|t| t.id.as_str()).collect();
+            let window = start - NEAR_S * 1000..r.read_at - OVERLAP_MS;
+            r.missed = list.iter().filter(|t| window.contains(&t.done) && !known.contains(t.id.as_str())).count();
+            if r.missed > 0 {
+                tracing::warn!("三组模拟：{} 有 {} 条成交是收尾时才读到的，下一场先不挂", r.slug, r.missed);
+            }
+        }
+        r.tape.add(list);
+        r.read_at = asked;
+        r.replay();
+        r.note_firsts(&self.set.watch);
+        r.done = true;
+        r.dirty = !self.db.keep(r);
+        Ok(true)
+    }
+
+    /// 收尾：读不到就一直试，从开始试算起六个小时还不行才作废。
     async fn finish(&self, start: i64) -> bool {
+        let began = self.now();
         loop {
-            let Some((id, v2, tokens, from)) = ({
-                let st = self.st.lock();
-                st.rounds.get(&start).map(|r| {
-                    let first = r.stakes.iter().flat_map(|s| &s.orders).map(|o| o.live).min().unwrap_or(i64::MAX);
-                    let near = start - (NEAR_S + self.set.rules.quote_s + 10) * 1000;
-                    (r.market.clone(), r.v2, r.tokens.clone(), first.min(near) - OVERLAP_MS)
-                })
-            }) else {
-                return false;
-            };
-            let asked = self.now();
-            match self.reader.matches(&id, v2, &tokens, from, Some(start + FINISH_MS), Class::Low).await {
-                Ok(list) => {
-                    let mut st = self.st.lock();
-                    let Some(r) = st.rounds.get_mut(&start) else { return false };
-                    // 盯着的时候就该读到、却没有的：当时的决定可能用了不全的数据
-                    let known: std::collections::HashSet<&str> = r.tape.trades.iter().map(|t| t.id.as_str()).collect();
-                    let window = start - NEAR_S * 1000..r.read_at - OVERLAP_MS;
-                    r.missed = list.iter().filter(|t| window.contains(&t.done) && !known.contains(t.id.as_str())).count();
-                    if r.missed > 0 {
-                        tracing::warn!("三组模拟：{} 有 {} 条成交是收尾时才读到的，下一场先不挂", r.slug, r.missed);
-                    }
-                    r.tape.add(list);
-                    r.read_at = asked;
-                    r.replay();
-                    r.note_firsts(&self.set.watch);
-                    (r.done, r.dirty) = (true, false);
-                    self.db.keep(r);
-                    return true;
+            match self.read_all(start).await {
+                Ok(there) => return there,
+                Err(e) if self.now() - began > 6 * HOUR_MS => {
+                    tracing::warn!("三组模拟：{start} 这一场的成交一直读不全（{}），作废", String::from(e));
+                    self.drop_round(start, None);
+                    return false;
                 }
-                Err(e) => {
-                    if asked - start > 6 * HOUR_MS {
-                        tracing::warn!("三组模拟：{start} 这一场的成交一直读不全（{}），作废", String::from(e));
-                        self.drop_round(start, None);
-                        return false;
-                    }
-                    self.clock.sleep_ms(10_000).await;
-                }
+                Err(_) => self.clock.sleep_ms(10_000).await,
             }
         }
     }
@@ -470,7 +492,7 @@ impl Session {
 
     fn drop_round(&self, start: i64, result: Option<Outcome>) {
         if let Some(r) = self.st.lock().rounds.remove(&start) {
-            self.db.finish(&r, result, self.now(), &self.own);
+            self.db.finish(&r, result, self.set.rules.card.get().end_of(start), self.now(), &self.own);
         }
     }
 
@@ -478,20 +500,24 @@ impl Session {
     async fn settle(&self, start: i64) {
         let end = self.set.rules.card.get().end_of(start);
         self.clock.sleep_until_ms(end + 10_000).await;
+        let began = self.now();
         loop {
             let Some((id, sets)) = self.st.lock().rounds.get(&start).map(|r| (r.market.clone(), r.sets)) else { return };
             if let Ok(m) = self.reader.market(&id).await {
                 let known = resolution(&m).filter(|_| settled(str_of(&m, "status")));
                 if let Some(o) = known.and_then(|r| Outcome::of(r, sets[0], sets[1])) {
-                    return self.drop_round(start, Some(o));
+                    // 临结算前再读一遍：收录得特别晚的成交这时也有了
+                    if self.read_all(start).await.is_ok() {
+                        return self.drop_round(start, Some(o));
+                    }
                 }
             }
-            let late = self.now() - end;
-            if late > 2 * DAY_MS {
-                tracing::warn!("三组模拟：{start} 这一场两天还没有官方结果，不计入成绩");
+            let waited = self.now() - began;
+            if waited > 2 * DAY_MS {
+                tracing::warn!("三组模拟：{start} 这一场等了两天还没有官方结果，不计入成绩");
                 return self.drop_round(start, None);
             }
-            self.clock.sleep_ms(if late < 10 * MINUTE_MS { 20_000 } else { 2 * MINUTE_MS }).await;
+            self.clock.sleep_ms(if waited < 10 * MINUTE_MS { 20_000 } else { 2 * MINUTE_MS }).await;
         }
     }
 }

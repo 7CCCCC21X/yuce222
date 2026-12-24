@@ -53,7 +53,7 @@ def last_bid(trades, side, now, seconds, own):
     for t in trades:
         if t["seen"] <= now and now - seconds * 1000 < t["at"] <= now:
             for s, price, _, who in t["legs"]:
-                if s == side and who not in own:
+                if s == side and who not in own and int(who, 16):   # 全零 = 从吃单方倒推的汇总行，不算
                     key = (t["at"], -int(price))
                     if best is None or key > best[0]:
                         best = (key, int(price))
@@ -61,20 +61,27 @@ def last_bid(trades, side, now, seconds, own):
 
 
 # --- 成交回放 -----------------------------------------------------------------------------------------------------------
-def replay(orders, scene, start, trades, path):
-    """同一边、同一价的几张模拟单（按挂上的先后）各会成交多少。返回每张的 [(撮合时刻, 份数 wei)]。"""
+def taker_of(t):
+    """这条成交是哪一张吃单：编号里依次是 交易哈希:结算编号:吃单哈希:挂单哈希。没有吃单哈希就看交易哈希。"""
+    part = t["id"].split(":")
+    return part[2] or part[0]
+
+
+def replay(orders, scene, start, trades, path, facing):
+    """同一边、同一价的几张模拟单（按挂上的先后）各会成交多少。返回每张的 [(时刻, 份数 wei, 是不是对面撞上来的)]。"""
     price, side, end = orders[0]["price"] * CENT, orders[0]["side"], start - 10_000
-    # 同一笔吃单的几条记录算一次扫单
+    # 一张吃单只在刚到的时候吃一次：拆成几笔上链的也算一次扫单
     sweeps, index = [], {}
     for t in trades:
         level = sum(int(n) for s, p, n, _ in t["legs"] if s == side and int(p) == price)
         deeper = sum(int(n) for s, p, n, _ in t["legs"] if s == side and int(p) < price)
         if level + deeper:
-            if t["sweep"] in index:
-                sweeps[index[t["sweep"]]][1] += level
-                sweeps[index[t["sweep"]]][2] += deeper
+            who = taker_of(t)
+            if who in index:
+                sweeps[index[who]][1] += level
+                sweeps[index[who]][2] += deeper
             else:
-                index[t["sweep"]] = len(sweeps)
+                index[who] = len(sweeps)
                 sweeps.append([t["at"], level, deeper])
     eaten = lambda a, b: sum(x[1] for x in sweeps if a < x[0] <= b)  # (a, b] 之间这一档被吃掉多少
     queue = []
@@ -82,21 +89,33 @@ def replay(orders, scene, start, trades, path):
         cut = o["gone"] if scene == "strict" else o["pulled"]
         queue.append({"live": o["live"], "off": min(cut, end) if cut else end, "ahead": int(o["ahead"]), "left": int(o["shares"]),
                       "before": (o["live"], int(o["ahead"])), "fills": []})
-    events = [(at, 0, level, deeper) for at, level, deeper in sweeps]
+    # 同一刻先算成交，再看对面撞上来的，最后看我们这一档的量
+    events = [(at, 0, level, deeper) for at, level, deeper in sweeps] + [(at, 1, int(n), 0) for at, n, _ in facing]
     if scene == "loose":
-        events += [(at, 1, int(n), 0) for at, n in path]
+        events += [(at, 2, int(n), 0) for at, n in path]
+    met = 0                                 # 对面现在挂着的量里，已经和我们成交掉的
     for at, kind, x, deeper in sorted(events, key=lambda e: (e[0], e[1])):
         here = [q for q in queue if q["live"] < at <= q["off"]]
         if kind == 0:
-            used = 0                    # 这一笔已经给了前面几张多少
+            whole = x + deeper              # 这一笔还没分掉的量
             for i, q in enumerate(here):
-                whole = max(0, x - q["ahead"]) + deeper
-                got = 0 if any(p["left"] for p in here[:i]) else min(q["left"], max(0, whole - used))
-                q["ahead"] = 0 if deeper else max(0, q["ahead"] - x)
+                # 扫穿了这一档：排在前面的不会比这一档被吃掉的还多
+                others = min(q["ahead"], x) if deeper else q["ahead"]
+                got = 0 if any(p["left"] for p in here[:i]) else min(q["left"], max(0, whole - others))
+                q["ahead"] = max(0, others - whole)
                 if got:
                     q["left"] -= got
-                    used += got
-                    q["fills"].append((at, got))
+                    whole -= got
+                    q["fills"].append((at, got, False))
+        elif kind == 1:
+            met = min(met, x)
+            for q in here if x else []:
+                q["ahead"] = 0              # 对面能停在这个价：我们这一档上没有别人了
+                got = min(q["left"], x - met)
+                if got:
+                    q["left"] -= got
+                    met += got
+                    q["fills"].append((at, got, True))
         else:
             for q in here:
                 gone = max(0, q["before"][1] - x - eaten(q["before"][0] - SLACK, at + SLACK))
@@ -136,6 +155,7 @@ def main():
         tape = json.loads(zlib.decompress(tape))
         trades = tape["trades"]
         paths = {(s, p): rows for s, p, rows in tape["levels"]}
+        facing = {(s, p): rows for s, p, rows in tape["facing"]}
         own = set(tape["own"])
         picks = {"B": {}, "C": {}}
         for m in marks:
@@ -169,14 +189,15 @@ def main():
                 groups[o["side"], o["price"]].append(o)
             again = {}
             for where, list_ in groups.items():
-                for o, fills in zip(list_, replay(list_, scene, start, trades, paths.get(where, []))):
+                for o, fills in zip(list_, replay(list_, scene, start, trades, paths.get(where, []), facing.get(where, []))):
                     again[id(o)] = fills
             for o in orders:
                 seen["挂单"] += 1
                 fills = again[id(o)]
-                if fills != [(f["at"], int(f["shares"])) for f in o["fills"]]:
+                if fills != [(f["at"], int(f["shares"]), f.get("quote", False)) for f in o["fills"]]:
                     wrong(start, f"{g}/{scene} {o['side']} {o['price']}¢ 的成交：记的 {o['fills']}，重算 {fills}")
                 seen["成交"] += len(fills)
+                seen["其中撞上来的"] += sum(f[2] for f in fills)
                 sides[o["side"]] += int(o["shares"])
                 left = start - o["sent"]
                 late = o["pulled"] and start - o["pulled"]
@@ -184,7 +205,7 @@ def main():
                     wrong(start, f"{g}/{scene} 在开场前 {left} 毫秒发了新单")
                 if late and not (-1 < (20_000 if g == "A" else 60_000) - late < 3_000):
                     wrong(start, f"{g}/{scene} 开场前 {late} 毫秒才撤")
-                if not late and sum(n for _, n in fills) < int(o["shares"]):
+                if not late and sum(f[1] for f in fills) < int(o["shares"]):
                     seen["没撤的单"] += 1
             if any(n > rules["shares"] * ONE for n in sides.values()):
                 wrong(start, f"{g}/{scene} 一侧超过 {rules['shares']} 份：{sides}")
@@ -222,7 +243,7 @@ def main():
 
 def report(db, run):
     names = {"A": "A 双边48¢", "A2": "A 同时点对照", "B": "B 逆势+配对", "C": "C 顺势47¢"}
-    print("各组独立，不能加在一起。保守：只有真扫过这一档的成交才往前排；宽松：前面撤单也让出位置。")
+    print("各组独立，不能加在一起。保守：只有真扫过这一档的成交才往前排；宽松：前面撤单也让出位置。对面报价撞上来的两种都算。")
     for g, name in names.items():
         for scene, word in (("strict", "保守"), ("loose", "宽松")):
             total, top, fall, cost, days, both, whole = F(0), F(0), F(0), F(0), collections.OrderedDict(), F(0), F(0)

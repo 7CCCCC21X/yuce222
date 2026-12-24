@@ -43,6 +43,8 @@ pub struct Listing {
     /// 接口写的挂单方费率原文。
     pub maker_fee: String,
     pub fee_bps: Option<u32>,
+    /// 新协议手续费公式里的指数；没写的按 1。
+    pub fee_exp: u32,
     pub neg_risk: bool,
     pub yield_bearing: bool,
     /// 价格小数位（新协议）；读不懂为 None。
@@ -158,6 +160,7 @@ impl Listing {
             question: [str_of(m, "question"), str_of(m, "title")].into_iter().find(|s| !s.is_empty()).unwrap_or("").to_string(),
             maker_fee: m.get("makerFeeBps").filter(|v| truthy(Some(v))).and_then(scalar).unwrap_or_else(|| "0".into()),
             fee_bps: i64_of(m, "feeRateBps").filter(|f| (0..=10_000).contains(f)).map(|f| f as u32),
+            fee_exp: i64_of(m, "feeExponent").filter(|e| (1..=10).contains(e)).unwrap_or(1) as u32,
             neg_risk: truthy(m.get("isNegRisk")),
             yield_bearing: truthy(m.get("isYieldBearing")),
             decimals: match m.get("decimalPrecision") {

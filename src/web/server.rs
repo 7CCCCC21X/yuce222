@@ -15,8 +15,10 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{watch, Semaphore};
 
 use super::auth::{verify_password, Role, Session, Sessions, FREE_TRIES};
 use super::system::Probe;
@@ -36,6 +38,8 @@ pub const SESSIONS: &str = "web_sessions";
 const LOGIN_WAIT: Duration = Duration::from_secs(3);
 /// 状态推送的间隔。
 const PUSH: Duration = Duration::from_millis(1_000);
+/// 传上来的对比文件最大多少字节。
+const UPLOAD_MAX: usize = 256 << 20;
 
 pub struct Web {
     pub control: Arc<Control>,
@@ -44,6 +48,8 @@ pub struct Web {
     sessions: Sessions,
     pub probe: Probe,
     push: watch::Sender<Arc<str>>,
+    /// 模拟账本的下载和上传，同时只做一件。
+    files: Arc<Semaphore>,
 }
 
 type Shared = Arc<Web>;
@@ -60,6 +66,7 @@ impl Web {
             sessions: Sessions::default(),
             probe: Probe::default(),
             push: watch::Sender::new("{}".into()),
+            files: Arc::new(Semaphore::new(1)),
             control,
             logs,
         };
@@ -345,6 +352,96 @@ async fn lab_rounds(State(web): State<Shared>, q: Params) -> Response {
     }
 }
 
+/// 放在模拟账本旁边的临时文件，用完就删。
+struct Temp(std::path::PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 下载模拟账本。`what=all`：连原始数据的完整副本；否则是两地对比用的小文件。
+async fn lab_file(State(web): State<Shared>, Extension(s): Extension<Session>, q: Params) -> Response {
+    if s.role != Role::Admin {
+        return say(StatusCode::FORBIDDEN, "只读账号不能下载");
+    }
+    let Ok(turn) = web.files.clone().try_acquire_owned() else {
+        return say(StatusCode::TOO_MANY_REQUESTS, "正在准备另一份文件，稍后再试");
+    };
+    let (set, all) = (web.eng().live().config.lab.clone(), param(&q, "what") == "all");
+    let day = beijing(web.eng().now()).date;
+    let name = format!(
+        "lab-{}{}{day}.sqlite3",
+        if all { "all-" } else { "" },
+        if set.node.is_empty() { String::new() } else { format!("{}-", set.node) }
+    );
+    let ready = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64), String> {
+        let db = set.db;
+        let size = std::fs::metadata(&db).map_err(|_| "还没有模拟账本：先开始模拟".to_string())?.len();
+        super::system::room_for(&db, size)?;
+        let temp = Temp(db.with_extension("download.tmp"));
+        crate::lab::view::copy(&db, &temp.0, all)?;
+        let read = || std::fs::File::open(&temp.0).and_then(|f| Ok((f.metadata()?.len(), f)));
+        // 打开以后就从目录里删掉：传到一半断了也不会留下垃圾
+        read().map(|(n, f)| (f, n)).map_err(|e| format!("副本读不了：{e}"))
+    });
+    let (file, size) = match ready.await {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => return say(StatusCode::CONFLICT, e),
+        Err(_) => return say(StatusCode::INTERNAL_SERVER_ERROR, "副本没做出来"),
+    };
+    let parts = futures_util::stream::try_unfold((tokio::fs::File::from_std(file), turn), |(mut f, turn)| async move {
+        let mut part = bytes::BytesMut::with_capacity(256 << 10);
+        let n = f.read_buf(&mut part).await?;
+        Ok::<_, std::io::Error>((n > 0).then(|| (part.freeze(), (f, turn))))
+    });
+    let mut res = Response::new(Body::from_stream(parts));
+    let kind = format!("attachment; filename=\"lab.sqlite3\"; filename*=UTF-8''{}", crate::network::api::segment(&name));
+    let head = res.headers_mut();
+    head.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/vnd.sqlite3"));
+    head.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    head.insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&kind).unwrap_or(HeaderValue::from_static("attachment")));
+    res
+}
+
+/// 传上另一台机器的对比文件，和本机的比同一条消息谁先收到。
+async fn lab_compare(State(web): State<Shared>, req: Request) -> Response {
+    let Ok(_turn) = web.files.clone().try_acquire_owned() else {
+        return say(StatusCode::TOO_MANY_REQUESTS, "正在处理另一份文件，稍后再试");
+    };
+    let db = web.eng().live().config.lab.db.clone();
+    if !db.exists() {
+        return say(StatusCode::CONFLICT, "这台还没有模拟账本：先开始模拟");
+    }
+    if let Err(e) = super::system::room_for(&db, UPLOAD_MAX as u64) {
+        return say(StatusCode::INSUFFICIENT_STORAGE, e);
+    }
+    let temp = Temp(db.with_extension("upload.tmp"));
+    let mut parts = req.into_body().into_data_stream();
+    let got = async {
+        let mut f = tokio::fs::File::create(&temp.0).await.map_err(|e| format!("存不下来：{e}"))?;
+        let mut n = 0;
+        while let Some(part) = parts.next().await {
+            let part = part.map_err(|_| "没传完就断了".to_string())?;
+            n += part.len();
+            if n > UPLOAD_MAX {
+                return Err(format!("文件太大（最多 {} MB）：要传的是“下载对比文件”得到的那个", UPLOAD_MAX >> 20));
+            }
+            f.write_all(&part).await.map_err(|e| format!("存不下来：{e}"))?;
+        }
+        f.flush().await.map_err(|e| format!("存不下来：{e}"))
+    };
+    if let Err(e) = got.await {
+        return say(StatusCode::BAD_REQUEST, e);
+    }
+    match tokio::task::spawn_blocking(move || crate::lab::view::compare(&db, &temp.0)).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => say(StatusCode::BAD_REQUEST, e),
+        Err(_) => say(StatusCode::INTERNAL_SERVER_ERROR, "没比出来"),
+    }
+}
+
 async fn settings(State(web): State<Shared>) -> Json<Value> {
     let live = web.eng().live();
     Json(json!({
@@ -463,6 +560,8 @@ pub fn router(web: Shared) -> Router {
         .route("/api/review", get(review_page))
         .route("/api/lab", get(lab_page))
         .route("/api/lab/rounds", get(lab_rounds))
+        .route("/api/lab/file", get(lab_file))
+        .route("/api/lab/compare", post(lab_compare))
         .route("/api/risk", get(|State(w): State<Shared>| async move { Json(view::risk(w.eng())) }))
         .route("/api/limits", get(|State(w): State<Shared>| async move { Json(view::limits(w.eng())) }))
         .route("/api/latency", get(|State(w): State<Shared>| async move { Json(view::latency(w.eng())) }))
