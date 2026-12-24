@@ -27,9 +27,10 @@ mkdir -p "$OUT"
 cp "$BIN" "$OUT/"
 # 只打包 Git 里有的文件：顺手放在目录里的 .env 之类绝不能跟着出去
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  git ls-files -z deploy docs README.md | xargs -0 cp --parents -t "$OUT"
+  git ls-files -z deploy docs README.md tools/lab | xargs -0 cp --parents -t "$OUT"
 else
   cp -R deploy docs README.md "$OUT/"
+  mkdir -p "$OUT/tools" && cp -R tools/lab "$OUT/tools/"
   find "$OUT" -name '.env' -delete
 fi
 (cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS)
